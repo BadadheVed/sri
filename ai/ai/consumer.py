@@ -31,7 +31,7 @@ async def run(settings: Settings, model, tools, prompt_client: PromptClient | No
     """Durable JetStream consumer loop: pulls pending incidents published by
     backend/, diagnoses each, POSTs the result back, then acks. Runs
     forever — called once from __main__.py at process startup."""
-    nc = await nats.connect(settings.nats_url)
+    nc = await nats.connect(settings.nats_url, **settings.nats_connect_auth())
     js = nc.jetstream()
     sub = await js.pull_subscribe(
         PENDING_SUBJECT,

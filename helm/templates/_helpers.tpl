@@ -209,3 +209,24 @@ credential. Call as include "sage.unusedEnv" (list "DATABASE_URL" ...).
   value: "unused-by-this-component"
 {{- end }}
 {{- end -}}
+
+{{/*
+Fails the render when natsToken and the bundled NATS disagree: a chart value
+cannot switch another chart's values, so the server half lives in
+values-nats-auth.yaml. A token the server does not require is sent for nothing;
+a server that requires one nobody was given refuses every client. An external
+NATS (nats.enabled=false) is outside this chart, and with secrets.existingSecret
+the token is in the admin's Secret, so neither is checked.
+*/}}
+{{- define "sage.natsAuthCheck" -}}
+{{- if .Values.nats.enabled -}}
+{{- $required := false -}}
+{{- if .Values.nats.config.merge -}}{{- if .Values.nats.config.merge.authorization -}}{{- $required = true -}}{{- end -}}{{- end -}}
+{{- if and .Values.natsToken (not $required) -}}
+{{- fail "natsToken is set but the bundled NATS does not require it: add -f helm/values-nats-auth.yaml (or set nats.enabled=false for an external NATS)" -}}
+{{- end -}}
+{{- if and $required (not .Values.natsToken) (not .Values.secrets.existingSecret) -}}
+{{- fail "the bundled NATS requires a token (helm/values-nats-auth.yaml) but natsToken is empty: set natsToken, or secrets.existingSecret with NATS_TOKEN in it" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

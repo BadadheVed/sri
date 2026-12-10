@@ -14,6 +14,10 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(extra="ignore")
 
     nats_url: str
+    # Optional shared token the NATS server requires of every client (Helm
+    # natsToken). Unset means no authentication (local dev). Hidden from repr so
+    # a logged Settings cannot show it.
+    nats_token: str = Field(default="", repr=False)
     backend_callback_url: str
     diagnosis_callback_token: str
     mcp_readonly_url: str
@@ -50,6 +54,13 @@ class Settings(BaseSettings):
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""
     langfuse_prompt_cache_ttl_seconds: int = 60
+
+    def nats_connect_auth(self) -> dict[str, str]:
+        """Keyword arguments for nats.connect that authenticate this process:
+        the token when one is configured, nothing otherwise. Both NATS
+        connections (consumer and chat) spread this, so there is one place that
+        knows how the token is presented."""
+        return {"token": self.nats_token} if self.nats_token else {}
 
 
 def load_settings() -> Settings:

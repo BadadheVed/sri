@@ -54,6 +54,7 @@ var scopedPods = []podSpec{
 			"OAUTH_GITHUB_CLIENT_SECRET": {"full", "existing"},
 			"OAUTH_GOOGLE_CLIENT_SECRET": {"full", "existing"},
 			"LANGFUSE_SECRET_KEY":        {"full"},
+			"NATS_TOKEN":                 {"existing"}, // with natsToken: helm_nats_token_test.go
 		},
 	},
 	{

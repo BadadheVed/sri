@@ -18,6 +18,8 @@ ALL_TOOLS = [
     "cluster_overview", "list_namespaces", "list_pods", "list_deployments", "list_nodes",
 ]
 
+WITHOUT_LOGS = [n for n in ALL_TOOLS if n != "get_pod_logs"]
+
 ALL_ACTIONS = ["restart_pod", "scale_deployment", "patch_resources", "rollback_deployment", "rollout_restart"]
 
 
@@ -78,7 +80,7 @@ async def test_get_fetches_with_its_own_bearer_token_and_parses_the_response():
     assert cfg == RuntimeConfig(
         llm_provider="openai", llm_model="gpt-4o", llm_api_key=LLM_KEY,
         langfuse_host="http://lf:3000", langfuse_public_key="pk-1", langfuse_secret_key=LF_SECRET,
-        enabled_read_tools=tuple(ALL_TOOLS), enabled_actions=tuple(ALL_ACTIONS),
+        enabled_read_tools=tuple(ALL_TOOLS), enabled_actions=tuple(ALL_ACTIONS), fetched=True,
     )
 
 
@@ -110,11 +112,21 @@ async def test_a_backend_that_does_not_send_enabled_actions_means_every_known_ac
     assert cfg.llm_api_key == LLM_KEY  # the rest of the response is still used
 
 
-def test_the_default_config_is_empty_and_unrestricted():
+def test_the_default_config_is_empty_and_marked_as_never_fetched():
     cfg = RuntimeConfig()
     assert cfg.llm_provider == cfg.llm_model == cfg.llm_api_key == ""
     assert cfg.enabled_read_tools is None
     assert cfg.enabled_actions is None
+    assert cfg.fetched is False
+
+
+async def test_a_parsed_response_is_marked_as_fetched_even_when_it_stores_nothing():
+    body = _body(llm={"provider": "", "model": "", "api_key": ""}, langfuse={"host": "", "public_key": "", "secret_key": ""})
+    assert (await _client(Backend(_ok(body))).get()).fetched is True
+
+
+def test_fetched_does_not_change_the_fingerprint():
+    assert fingerprint(RuntimeConfig(fetched=True)) == fingerprint(RuntimeConfig())
 
 
 # --- TTL cache ---------------------------------------------------------------
@@ -176,10 +188,11 @@ FAILURES["connection refused"] = _raise(httpx.ConnectError("refused"))
 
 
 @pytest.mark.parametrize("name", sorted(FAILURES))
-async def test_any_failure_with_nothing_cached_returns_an_empty_unrestricted_config(name):
+async def test_any_failure_with_nothing_cached_returns_an_empty_never_fetched_config(name):
     cfg = await _client(Backend(FAILURES[name])).get()
     assert cfg == RuntimeConfig()
     assert cfg.enabled_read_tools is None
+    assert cfg.fetched is False
 
 
 @pytest.mark.parametrize("name", sorted(FAILURES))
@@ -342,27 +355,117 @@ def _resolver(cfg: RuntimeConfig, settings=None, tools=None, *, build_model=None
     return resolver, client, built_models, built_prompts
 
 
-async def test_empty_config_uses_the_env_model_prompt_and_all_tools_without_building_anything():
+async def test_empty_config_uses_the_env_model_prompt_and_every_tool_but_pod_logs_without_building_anything():
     resolver, client, models, prompts = _resolver(RuntimeConfig())
     model, tools, prompt, actions = await resolver.resolve()
     assert (model, prompt) == ("env-model", "env-prompt")
-    assert [t.name for t in tools] == ALL_TOOLS
+    assert [t.name for t in tools] == WITHOUT_LOGS  # never fetched: no get_pod_logs
     assert actions is None  # nothing stored: every known action
     assert models == [] and prompts == []
     assert client.calls == 1
 
 
 async def test_stored_values_override_env_per_field_and_empty_fields_fall_back_to_env():
-    cfg = RuntimeConfig(llm_model="gpt-4o", llm_api_key="sk-stored", langfuse_host="http://stored-lf")
+    # A new Langfuse host needs its own stored secret (see the F5 tests below),
+    # so the public key is the field left to fall back to the environment.
+    cfg = RuntimeConfig(llm_model="gpt-4o", llm_api_key="sk-stored", langfuse_host="http://stored-lf", langfuse_secret_key="sk-stored-lf")
     resolver, _, models, prompts = _resolver(cfg)
     await resolver.resolve()
 
     eff = models[0]
     assert (eff.llm_provider, eff.llm_model, eff.llm_api_key) == ("anthropic", "gpt-4o", "sk-stored")
     lf = prompts[0]
-    assert (lf.langfuse_host, lf.langfuse_public_key, lf.langfuse_secret_key) == ("http://stored-lf", "pk-env", "sk-env-lf")
+    assert (lf.langfuse_host, lf.langfuse_public_key, lf.langfuse_secret_key) == ("http://stored-lf", "pk-env", "sk-stored-lf")
     # Everything else is the env settings, untouched.
     assert eff.nats_url == "n" and lf.langfuse_enabled is True
+
+
+# --- F5: the environment's secret only goes to the provider/host it belongs to ---
+
+
+def _warnings(caplog) -> str:
+    return "\n".join(r.getMessage() + " " + str(r.args) for r in caplog.records if r.levelno >= logging.WARNING)
+
+
+async def test_a_changed_llm_provider_without_a_stored_key_is_ignored_and_never_gets_the_env_key(caplog):
+    cfg = RuntimeConfig(llm_provider="openrouter", llm_model="some/model", fetched=True)
+    resolver, _, models, _ = _resolver(cfg)
+    with caplog.at_level(logging.DEBUG):
+        await resolver.resolve()
+
+    eff = models[0]  # built from the environment's settings, not the stored overlay
+    assert (eff.llm_provider, eff.llm_model, eff.llm_api_key) == ("anthropic", "claude-env", "sk-env-key")
+    text = _warnings(caplog)
+    assert "provider" in text  # a warning says why
+    assert "sk-env-key" not in "\n".join(r.getMessage() + str(r.args) for r in caplog.records)
+
+
+async def test_a_changed_llm_provider_with_its_own_stored_key_is_used():
+    cfg = RuntimeConfig(llm_provider="openrouter", llm_model="some/model", llm_api_key="sk-or-stored", fetched=True)
+    resolver, _, models, _ = _resolver(cfg)
+    await resolver.resolve()
+    eff = models[0]
+    assert (eff.llm_provider, eff.llm_model, eff.llm_api_key) == ("openrouter", "some/model", "sk-or-stored")
+
+
+async def test_the_same_llm_provider_without_a_stored_key_keeps_the_env_key_and_takes_the_stored_model(caplog):
+    cfg = RuntimeConfig(llm_provider="anthropic", llm_model="claude-other", fetched=True)
+    resolver, _, models, _ = _resolver(cfg)
+    with caplog.at_level(logging.DEBUG):
+        await resolver.resolve()
+    eff = models[0]
+    assert (eff.llm_provider, eff.llm_model, eff.llm_api_key) == ("anthropic", "claude-other", "sk-env-key")
+    assert _warnings(caplog) == ""
+
+
+async def test_a_stored_model_alone_keeps_the_env_provider_and_key():
+    resolver, _, models, _ = _resolver(RuntimeConfig(llm_model="claude-other", fetched=True))
+    await resolver.resolve()
+    eff = models[0]
+    assert (eff.llm_provider, eff.llm_model, eff.llm_api_key) == ("anthropic", "claude-other", "sk-env-key")
+
+
+async def test_a_changed_langfuse_host_without_a_stored_secret_is_ignored_and_never_gets_the_env_secret(caplog):
+    cfg = RuntimeConfig(langfuse_host="http://other-lf", langfuse_public_key="pk-stored", fetched=True)
+    resolver, _, _, prompts = _resolver(cfg)
+    with caplog.at_level(logging.DEBUG):
+        await resolver.resolve()
+
+    lf = prompts[0]  # built from the environment's settings, not the stored overlay
+    assert (lf.langfuse_host, lf.langfuse_public_key, lf.langfuse_secret_key) == ("http://env-lf", "pk-env", "sk-env-lf")
+    assert "host" in _warnings(caplog)
+    logged = "\n".join(r.getMessage() + str(r.args) for r in caplog.records)
+    assert "sk-env-lf" not in logged and "http://other-lf" not in logged
+
+
+async def test_a_changed_langfuse_host_with_its_own_stored_secret_is_used():
+    cfg = RuntimeConfig(langfuse_host="http://other-lf", langfuse_public_key="pk-stored", langfuse_secret_key="sk-lf-stored", fetched=True)
+    resolver, _, _, prompts = _resolver(cfg)
+    await resolver.resolve()
+    lf = prompts[0]
+    assert (lf.langfuse_host, lf.langfuse_public_key, lf.langfuse_secret_key) == ("http://other-lf", "pk-stored", "sk-lf-stored")
+
+
+async def test_the_same_langfuse_host_without_a_stored_secret_keeps_the_env_secret(caplog):
+    cfg = RuntimeConfig(langfuse_host="http://env-lf", langfuse_public_key="pk-stored", fetched=True)
+    resolver, _, _, prompts = _resolver(cfg)
+    with caplog.at_level(logging.DEBUG):
+        await resolver.resolve()
+    lf = prompts[0]
+    assert (lf.langfuse_host, lf.langfuse_public_key, lf.langfuse_secret_key) == ("http://env-lf", "pk-stored", "sk-env-lf")
+    assert _warnings(caplog) == ""
+
+
+async def test_the_two_overlays_are_judged_independently():
+    # A rejected LLM provider change must not throw away a valid Langfuse change, or the reverse.
+    cfg = RuntimeConfig(
+        llm_provider="openrouter", llm_model="some/model",
+        langfuse_host="http://other-lf", langfuse_secret_key="sk-lf-stored", fetched=True,
+    )
+    resolver, _, models, prompts = _resolver(cfg)
+    await resolver.resolve()
+    assert (models[0].llm_provider, models[0].llm_api_key) == ("anthropic", "sk-env-key")
+    assert (prompts[0].langfuse_host, prompts[0].langfuse_secret_key) == ("http://other-lf", "sk-lf-stored")
 
 
 async def test_the_model_and_prompt_client_are_rebuilt_once_per_change_not_per_message():
@@ -460,22 +563,91 @@ async def test_an_action_change_alone_does_not_rebuild_anything():
         (None, ALL_TOOLS),
         (("not_a_tool",), []),
     ],
-    ids=["all nine", "subset", "cluster-state subset", "explicit empty", "failed fetch is unrestricted", "unknown names match nothing"],
+    ids=["all nine", "subset", "cluster-state subset", "explicit empty", "fetched with no list is unrestricted", "unknown names match nothing"],
 )
 async def test_tools_are_filtered_to_the_enabled_list(enabled, expected):
-    resolver, *_ = _resolver(RuntimeConfig(enabled_read_tools=enabled))
+    resolver, *_ = _resolver(RuntimeConfig(enabled_read_tools=enabled, fetched=True))
     _m, tools, _p, _a = await resolver.resolve()
     assert [t.name for t in tools] == expected
 
 
-async def test_a_failed_fetch_leaves_tools_unrestricted_end_to_end():
+async def test_a_failed_first_fetch_drops_get_pod_logs_end_to_end_and_leaves_actions_alone():
     backend = Backend(FAILURES["http 500"])
     client = _client(backend)
     resolver = RuntimeResolver(_settings(), client, "env-model", _tools(), "env-prompt", build_model=lambda s: "m", build_prompt=lambda s: "p")
     model, tools, prompt, actions = await resolver.resolve()
     assert (model, prompt) == ("env-model", "env-prompt")
-    assert [t.name for t in tools] == ALL_TOOLS
-    assert actions is None  # and every known action stays recommendable; backend/ still enforces its policy
+    assert [t.name for t in tools] == WITHOUT_LOGS
+    assert actions is None  # every known action stays recommendable; backend/ still enforces its policy
+
+
+# --- F2a: a config that was never fetched must not mean "every read tool" ------
+
+
+async def test_first_fetch_fails_then_succeeds_get_pod_logs_returns_when_the_list_allows_it():
+    mode = {"fail": True}
+
+    def respond(request):
+        return FAILURES["http 500"](request) if mode["fail"] else httpx.Response(200, json=_body())
+
+    clock = Clock()
+    client = _client(Backend(respond), clock)
+    resolver = RuntimeResolver(_settings(), client, "env-model", _tools(), "env-prompt", build_model=lambda s: "m", build_prompt=lambda s: "p")
+
+    _m, tools, _p, _a = await resolver.resolve()
+    assert "get_pod_logs" not in [t.name for t in tools]
+    assert [t.name for t in tools] == WITHOUT_LOGS  # every other read tool still works
+
+    mode["fail"] = False
+    clock.now += 31
+    _m, tools, _p, _a = await resolver.resolve()
+    assert [t.name for t in tools] == ALL_TOOLS  # the backend's explicit list (all tools) is honoured
+
+
+async def test_a_successful_fetch_with_an_explicit_list_that_includes_get_pod_logs_keeps_it():
+    backend = Backend(_ok(_body(enabled_read_tools=["get_pod_logs", "describe_pod"])))
+    resolver = RuntimeResolver(_settings(), _client(backend), "env-model", _tools(), "env-prompt", build_model=lambda s: "m", build_prompt=lambda s: "p")
+    _m, tools, _p, _a = await resolver.resolve()
+    assert [t.name for t in tools] == ["get_pod_logs", "describe_pod"]
+
+
+async def test_a_successful_fetch_with_an_explicit_list_that_excludes_get_pod_logs_drops_it():
+    backend = Backend(_ok(_body(enabled_read_tools=["describe_pod", "list_pods"])))
+    resolver = RuntimeResolver(_settings(), _client(backend), "env-model", _tools(), "env-prompt", build_model=lambda s: "m", build_prompt=lambda s: "p")
+    _m, tools, _p, _a = await resolver.resolve()
+    assert [t.name for t in tools] == ["describe_pod", "list_pods"]
+
+
+async def test_a_failure_after_a_good_fetch_keeps_the_explicit_list_not_the_never_fetched_rule():
+    mode = {"fail": False}
+
+    def respond(request):
+        return FAILURES["http 500"](request) if mode["fail"] else httpx.Response(200, json=_body(enabled_read_tools=["get_pod_logs", "describe_pod"]))
+
+    clock = Clock()
+    resolver = RuntimeResolver(_settings(), _client(Backend(respond), clock), "env-model", _tools(), "env-prompt", build_model=lambda s: "m", build_prompt=lambda s: "p")
+    assert [t.name for t in (await resolver.resolve())[1]] == ["get_pod_logs", "describe_pod"]
+
+    mode["fail"] = True
+    clock.now += 31
+    assert [t.name for t in (await resolver.resolve())[1]] == ["get_pod_logs", "describe_pod"]
+
+
+async def test_the_never_fetched_warning_is_logged_once_not_once_per_call(caplog):
+    resolver, *_ = _resolver(RuntimeConfig())
+    with caplog.at_level(logging.WARNING, logger="ai.runtime_config"):
+        for _ in range(3):
+            await resolver.resolve()
+    warnings = [r for r in caplog.records if "get_pod_logs" in r.getMessage()]
+    assert len(warnings) == 1
+    assert warnings[0].levelno == logging.WARNING
+
+
+async def test_no_never_fetched_warning_after_a_successful_fetch(caplog):
+    resolver, *_ = _resolver(RuntimeConfig(enabled_read_tools=tuple(ALL_TOOLS), fetched=True))
+    with caplog.at_level(logging.WARNING, logger="ai.runtime_config"):
+        await resolver.resolve()
+    assert [r for r in caplog.records if "get_pod_logs" in r.getMessage()] == []
 
 
 def test_the_effective_settings_never_mutate_the_env_settings():

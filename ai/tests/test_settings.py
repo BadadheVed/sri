@@ -126,3 +126,39 @@ def test_a_nonsensical_cost_control_fails_at_startup(monkeypatch):
     monkeypatch.setenv("DIAGNOSIS_DAILY_TOKEN_BUDGET", "-1")
     with pytest.raises(ValidationError):
         Settings(**_REQUIRED)
+
+
+# --- NATS auth token ---------------------------------------------------------
+
+
+def _with_nats_token(**extra) -> Settings:
+    return Settings(
+        nats_url="n", backend_callback_url="b", diagnosis_callback_token="d",
+        mcp_readonly_url="m", mcp_readonly_token="t",
+        llm_provider="anthropic", llm_api_key="k", llm_model="claude-sonnet-4-5", **extra,
+    )
+
+
+def test_nats_token_is_optional_and_means_no_auth_when_unset(monkeypatch):
+    monkeypatch.delenv("NATS_TOKEN", raising=False)
+    s = _with_nats_token()
+    assert s.nats_token == ""
+    assert s.nats_connect_auth() == {}
+
+
+def test_nats_token_loads_from_the_environment_and_becomes_the_connect_kwarg(monkeypatch):
+    for key, val in {
+        "NATS_URL": "n", "BACKEND_CALLBACK_URL": "b", "DIAGNOSIS_CALLBACK_TOKEN": "d",
+        "MCP_READONLY_URL": "m", "MCP_READONLY_TOKEN": "t",
+        "LLM_PROVIDER": "anthropic", "LLM_API_KEY": "k", "LLM_MODEL": "claude-sonnet-4-5",
+        "NATS_TOKEN": "shared-nats-token",
+    }.items():
+        monkeypatch.setenv(key, val)
+    s = Settings()
+    assert s.nats_connect_auth() == {"token": "shared-nats-token"}
+
+
+def test_the_nats_token_is_not_in_repr_or_str():
+    s = _with_nats_token(nats_token="shared-nats-token")
+    assert "shared-nats-token" not in repr(s)
+    assert "shared-nats-token" not in str(s)

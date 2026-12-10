@@ -44,9 +44,17 @@ type Client struct {
 }
 
 // NewClient connects to NATS and ensures StreamName exists (idempotent —
-// CreateOrUpdateStream is safe to call on every process start).
-func NewClient(ctx context.Context, url string) (*Client, error) {
-	nc, err := nats.Connect(url)
+// CreateOrUpdateStream is safe to call on every process start). token is the
+// shared NATS_TOKEN; empty connects without authentication (local dev). This is
+// the backend's only NATS connection (the chat shares it through Conn), so it is
+// the one place the token is presented. The token is never logged or put in an
+// error.
+func NewClient(ctx context.Context, url, token string) (*Client, error) {
+	var opts []nats.Option
+	if token != "" {
+		opts = append(opts, nats.Token(token))
+	}
+	nc, err := nats.Connect(url, opts...)
 	if err != nil {
 		return nil, err
 	}

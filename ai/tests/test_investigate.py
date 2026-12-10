@@ -59,6 +59,24 @@ def test_parse_diagnosis_clamps_scale_deployment_bool_replicas_to_none():
     assert _parse_diagnosis(text).recommended_action == "none"
 
 
+@pytest.mark.parametrize("replicas", ["0", "-1", "101", "1000", "true", '"3"', "2.0", "null"])
+def test_parse_diagnosis_clamps_scale_deployment_outside_1_to_100_or_not_an_int_to_none(replicas):
+    # Scale-to-zero is a human decision (the scale_to_zero safety-floor entry),
+    # so replicas < 1 is invalid here, and anything above 100 is not a fix.
+    text = f'{{"failure_mode": "X", "recommended_action": "scale_deployment", "action_params": {{"replicas": {replicas}}}, "confidence": 0.8}}'
+    diagnosis = _parse_diagnosis(text)
+    assert diagnosis.recommended_action == "none"
+    assert diagnosis.action_params == {}
+
+
+@pytest.mark.parametrize("replicas", [1, 100])
+def test_parse_diagnosis_accepts_scale_deployment_at_both_ends_of_1_to_100(replicas):
+    text = f'{{"failure_mode": "X", "recommended_action": "scale_deployment", "action_params": {{"replicas": {replicas}}}, "confidence": 0.8}}'
+    diagnosis = _parse_diagnosis(text)
+    assert diagnosis.recommended_action == "scale_deployment"
+    assert diagnosis.action_params == {"replicas": replicas}
+
+
 def test_parse_diagnosis_accepts_patch_resources_with_memory_limit_only():
     text = '{"failure_mode": "OOMKilled", "recommended_action": "patch_resources", "action_params": {"memory_limit": "512Mi"}, "confidence": 0.85}'
     diagnosis = _parse_diagnosis(text)

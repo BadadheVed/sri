@@ -71,6 +71,10 @@ spec:
                   name: {{ include "sage.secretName" . }}
                   key: RUNTIME_CONFIG_TOKEN
                   optional: true
+            {{- if or .Values.secrets.existingSecret .Values.natsToken }}
+            # Shared NATS token (optional: absent means NATS needs none).
+            {{- include "sage.secretEnv" (dict "ctx" . "key" "NATS_TOKEN" "optional" true) | nindent 12 }}
+            {{- end }}
             {{- if .Values.langfuse.enabled }}
             - name: LANGFUSE_SECRET_KEY
               valueFrom:

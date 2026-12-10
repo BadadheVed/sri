@@ -28,7 +28,7 @@ type RestartPodOutput struct {
 type ScaleDeploymentInput struct {
 	Namespace string `json:"namespace" jsonschema:"the pod's namespace"`
 	Name      string `json:"name" jsonschema:"the pod's own name — the owning Deployment is resolved automatically"`
-	Replicas  int32  `json:"replicas" jsonschema:"desired replica count"`
+	Replicas  int32  `json:"replicas" jsonschema:"desired replica count, 1 to 100; a scale-up is capped at max(2 x current, current + 2)"`
 }
 type ScaleDeploymentOutput struct {
 	Status         string `json:"status"`
@@ -171,7 +171,7 @@ func main() {
 		Name:        "restart_pod",
 		Description: "Evicts a pod through the Eviction API so its owning controller recreates it and PodDisruptionBudgets are honoured. Idempotent — safe to call on an already-gone pod. Refuses a pod with no controller or owned by a DaemonSet, and never deletes when a PodDisruptionBudget blocks the eviction.",
 	}, restartPod)
-	mcp.AddTool(server, &mcp.Tool{Name: "scale_deployment", Description: "Resolves the pod's owning Deployment and sets its replica count."}, scaleDeployment)
+	mcp.AddTool(server, &mcp.Tool{Name: "scale_deployment", Description: "Resolves the pod's owning Deployment and sets its replica count. Refuses zero, more than 100, and a scale-up beyond max(2 x current, current + 2)."}, scaleDeployment)
 	mcp.AddTool(server, &mcp.Tool{Name: "patch_resources", Description: "Bumps memory/CPU limits on every container of the pod's owning Deployment."}, patchResources)
 	mcp.AddTool(server, &mcp.Tool{Name: "rollback_deployment", Description: "Reverts the pod's owning Deployment to its immediately previous ReplicaSet revision."}, rollbackDeployment)
 	mcp.AddTool(server, &mcp.Tool{Name: "rollout_restart", Description: "Restarts every pod of the pod's owning Deployment by stamping kubectl.kubernetes.io/restartedAt on its pod template. Refuses a paused Deployment or one with fewer than 2 replicas."}, rolloutRestart)

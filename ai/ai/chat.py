@@ -190,7 +190,7 @@ async def run(settings: Settings, model, tools, runtime=None) -> None:
         # No limit on reconnect attempts: unlike the consumer, whose failure ends
         # the process and gets it restarted, nothing would revive a chat whose
         # connection had given up.
-        nc = await nats.connect(settings.nats_url, max_reconnect_attempts=-1)
+        nc = await nats.connect(settings.nats_url, max_reconnect_attempts=-1, **settings.nats_connect_auth())
         await nc.subscribe(CHAT_SUBJECT, queue=CHAT_QUEUE, cb=on_request)
         logger.info("chat started, subscribed to %s (queue %s)", CHAT_SUBJECT, CHAT_QUEUE)
         await _wait_forever()

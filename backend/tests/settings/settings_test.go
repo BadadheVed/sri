@@ -226,6 +226,37 @@ func TestSettings_RuntimeConfigTokenOptionalAndSeparate(t *testing.T) {
 	}
 }
 
+// NATS_TOKEN is optional (empty means no NATS auth, for local dev), is never
+// among the missing-required names, and never appears in a validation error.
+func TestSettings_NATSTokenOptionalAndNeverInErrors(t *testing.T) {
+	s := validSettings()
+	s.NATSToken = ""
+	if err := s.Validate(); err != nil {
+		t.Fatalf("empty NATS_TOKEN must be valid (no NATS auth), got %v", err)
+	}
+
+	bad := validSettings()
+	bad.NATSToken = "nats-secret-value-xyz"
+	bad.SlackBotToken = ""
+	err := bad.Validate()
+	if err == nil {
+		t.Fatal("expected an error for the missing Slack token")
+	}
+	if contains(err.Error(), "NATS_TOKEN") || contains(err.Error(), "nats-secret-value-xyz") {
+		t.Fatalf("the NATS token or its name leaked into the validation error: %v", err)
+	}
+
+	setRequiredEnv(t)
+	t.Setenv("NATS_TOKEN", "")
+	if got := settings.Load().NATSToken; got != "" {
+		t.Fatalf("NATSToken defaults to %q, want empty", got)
+	}
+	t.Setenv("NATS_TOKEN", "nats-secret-value-xyz")
+	if got := settings.Load().NATSToken; got != "nats-secret-value-xyz" {
+		t.Fatalf("NATSToken = %q", got)
+	}
+}
+
 // OAuth is off unless configured: no variable is required, and none set means
 // no provider credentials reach the API.
 func TestSettings_OAuthDefaultsToUnset(t *testing.T) {

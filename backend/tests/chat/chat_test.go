@@ -97,12 +97,49 @@ func TestAsk_WorksThroughTheConnectionTheIncidentQueueOwns(t *testing.T) {
 	// on sage.incidents.pending must not swallow the chat subject (a stream
 	// that did would answer the request with its own acknowledgement).
 	url := startNATS(t)
-	publisher, err := incidentqueue.NewClient(context.Background(), url)
+	publisher, err := incidentqueue.NewClient(context.Background(), url, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(publisher.Close)
 	respond(t, connect(t, url), `{"reply":"ok","tool_calls":[],"error":null}`, 0)
+
+	reply, err := chat.NewNATS(publisher.Conn(), chat.Timeout).Ask(context.Background(), request)
+	if err != nil || reply.Reply != "ok" {
+		t.Fatalf("reply %+v, err %v", reply, err)
+	}
+}
+
+func TestAsk_WorksOverATokenProtectedServerThroughTheQueueConnection(t *testing.T) {
+	// With natsToken set the chart's NATS refuses anonymous clients. The chat
+	// shares the incident queue's connection, so the token that connection
+	// presents is what lets the request through; an anonymous client (any other
+	// pod) is refused outright.
+	opts := natstest.DefaultTestOptions
+	opts.Port = -1
+	opts.JetStream = true
+	opts.StoreDir = t.TempDir()
+	opts.Authorization = "shared-nats-token"
+	srv := natstest.RunServer(&opts)
+	t.Cleanup(srv.Shutdown)
+	url := srv.ClientURL()
+
+	if anon, err := nats.Connect(url); err == nil {
+		anon.Close()
+		t.Fatal("an anonymous client connected to a token-protected server")
+	}
+
+	publisher, err := incidentqueue.NewClient(context.Background(), url, "shared-nats-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(publisher.Close)
+	ai, err := nats.Connect(url, nats.Token("shared-nats-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ai.Close)
+	respond(t, ai, `{"reply":"ok","tool_calls":[],"error":null}`, 0)
 
 	reply, err := chat.NewNATS(publisher.Conn(), chat.Timeout).Ask(context.Background(), request)
 	if err != nil || reply.Reply != "ok" {

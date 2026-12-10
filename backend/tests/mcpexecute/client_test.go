@@ -353,7 +353,8 @@ func TestClient_ScaleDeployment_CallsToolAndReturnsDeploymentName(t *testing.T) 
 		t.Fatalf("NewClient: %v", err)
 	}
 
-	name, err := client.ScaleDeployment(ctx, "default", "web-abc123-xyz", 5)
+	// 2 -> 4 is exactly the scale-up cap (max(2x2, 2+2)); 5 would be refused.
+	name, err := client.ScaleDeployment(ctx, "default", "web-abc123-xyz", 4)
 	if err != nil {
 		t.Fatalf("ScaleDeployment: %v", err)
 	}
@@ -365,8 +366,23 @@ func TestClient_ScaleDeployment_CallsToolAndReturnsDeploymentName(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Get deployment after scale: %v", err)
 	}
-	if updated.Spec.Replicas == nil || *updated.Spec.Replicas != 5 {
-		t.Errorf("expected replicas == 5, got %v", updated.Spec.Replicas)
+	if updated.Spec.Replicas == nil || *updated.Spec.Replicas != 4 {
+		t.Errorf("expected replicas == 4, got %v", updated.Spec.Replicas)
+	}
+
+	// The executor's refusals come back through the tool as an error, and the
+	// Deployment is left as it was.
+	for _, replicas := range []int32{0, 9} {
+		if _, err := client.ScaleDeployment(ctx, "default", "web-abc123-xyz", replicas); err == nil {
+			t.Errorf("expected scale to %d to be refused (zero, and 9 is over the cap from 4)", replicas)
+		}
+	}
+	after, err := clientset.AppsV1().Deployments("default").Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get deployment after refused scales: %v", err)
+	}
+	if after.Spec.Replicas == nil || *after.Spec.Replicas != 4 {
+		t.Errorf("a refused scale changed the replicas to %v, want 4", after.Spec.Replicas)
 	}
 }
 

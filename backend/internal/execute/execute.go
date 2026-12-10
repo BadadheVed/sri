@@ -17,6 +17,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
 
+	"sre-platform/backend/internal/analyze"
 	"sre-platform/backend/internal/k8sresolve"
 )
 
@@ -68,6 +69,10 @@ func (e *Executor) RestartPod(ctx context.Context, namespace, name string) error
 // ScaleDeployment resolves podName's owning Deployment and sets its replica
 // count via the scale subresource (so RBAC only needs `update` on
 // deployments/scale, not on the Deployment object itself).
+//
+// It refuses replicas below analyze.ScaleMinReplicas (scale-to-zero needs a
+// human), above analyze.ScaleMaxReplicas, and a scale-up beyond
+// analyze.ScaleUpLimit of the live count. A refusal never calls UpdateScale.
 func (e *Executor) ScaleDeployment(ctx context.Context, namespace, podName string, replicas int32) (string, error) {
 	deploymentName, err := k8sresolve.OwningDeployment(ctx, e.clientset, namespace, podName)
 	if err != nil {
@@ -76,6 +81,17 @@ func (e *Executor) ScaleDeployment(ctx context.Context, namespace, podName strin
 	scale, err := e.clientset.AppsV1().Deployments(namespace).GetScale(ctx, deploymentName, metav1.GetOptions{})
 	if err != nil {
 		return deploymentName, fmt.Errorf("scale deployment: get scale for %s/%s: %w", namespace, deploymentName, err)
+	}
+	// Scale-to-zero is a human decision, and a scale-up is bounded against what
+	// is running now, so a bad value from any caller never reaches the cluster.
+	if replicas < analyze.ScaleMinReplicas {
+		return deploymentName, fmt.Errorf("scale deployment: replicas must be at least %d, got %d for %s/%s; scaling to zero needs a human", analyze.ScaleMinReplicas, replicas, namespace, deploymentName)
+	}
+	if replicas > analyze.ScaleMaxReplicas {
+		return deploymentName, fmt.Errorf("scale deployment: replicas must be at most %d, got %d for %s/%s; needs a human", analyze.ScaleMaxReplicas, replicas, namespace, deploymentName)
+	}
+	if limit := analyze.ScaleUpLimit(scale.Spec.Replicas); replicas > limit {
+		return deploymentName, fmt.Errorf("scale deployment: %s/%s runs %d replicas, so one step may go to at most %d (max of 2x current and current+2), not %d; needs a human", namespace, deploymentName, scale.Spec.Replicas, limit, replicas)
 	}
 	scale.Spec.Replicas = replicas
 	if _, err := e.clientset.AppsV1().Deployments(namespace).UpdateScale(ctx, deploymentName, scale, metav1.UpdateOptions{}); err != nil {
@@ -200,6 +216,10 @@ func (e *Executor) RollbackDeployment(ctx context.Context, namespace, podName st
 		}
 
 		deployment.Spec.Template = *target.Spec.Template.DeepCopy()
+		// The ReplicaSet's template carries the controller's own hash label;
+		// `kubectl rollout undo` drops it, and a stale copy would be permanent
+		// drift for GitOps tools and a later unexpected rollout.
+		delete(deployment.Spec.Template.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
 		if deployment.Annotations == nil {
 			deployment.Annotations = map[string]string{}
 		}

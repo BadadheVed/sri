@@ -82,6 +82,9 @@ spec:
             {{- if or .Values.secrets.existingSecret .Values.runtimeConfigToken }}
             {{- include "sage.secretEnv" (dict "ctx" . "key" "RUNTIME_CONFIG_TOKEN" "optional" true) | nindent 12 }}
             {{- end }}
+            {{- if or .Values.secrets.existingSecret .Values.natsToken }}
+            {{- include "sage.secretEnv" (dict "ctx" . "key" "NATS_TOKEN" "optional" true) | nindent 12 }}
+            {{- end }}
             {{- if or .Values.secrets.existingSecret .Values.oauth.github.clientSecret }}
             {{- include "sage.secretEnv" (dict "ctx" . "key" "OAUTH_GITHUB_CLIENT_SECRET" "optional" true) | nindent 12 }}
             {{- end }}

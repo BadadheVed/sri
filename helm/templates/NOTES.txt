@@ -46,6 +46,8 @@ Product web app (sign-in, clusters, incidents, settings):
   starts with no users{{ if .Values.auth.setupToken }} (you set auth.setupToken, so use that value instead){{ end }}. Read it with:
     kubectl logs deploy/{{ include "sage.backend.fullname" . }} -n {{ .Release.Namespace }} | grep "setup token"
   Open the web app's sign-up page and paste it to create the first admin.
+  The setup token is logged once at WARN when no admin exists, and is useless after the first admin is created.
+  If logs are shipped to a shared aggregator, set auth.setupToken explicitly and rotate it after sign-up.
 {{- if not .Values.auth.allowedOrigins }}
 
 WARNING: auth.allowedOrigins is empty, so the backend rejects every browser
@@ -77,10 +79,22 @@ WARNING: auth.allowedOrigins is empty, so the backend rejects every browser
 {{- if .Values.secrets.existingSecret }}
 
   secrets.existingSecret is set: settingsEncryptionKey, auth.setupToken,
-  runtimeConfigToken and oauth.*.clientSecret are NOT read from values. Put
-  SETTINGS_ENCRYPTION_KEY, SETUP_TOKEN, RUNTIME_CONFIG_TOKEN and
-  OAUTH_{GITHUB,GOOGLE}_CLIENT_SECRET in that Secret instead, and restart the
-  backend and ai pods after changing it.
+  runtimeConfigToken, natsToken and oauth.*.clientSecret are NOT read from
+  values. Put SETTINGS_ENCRYPTION_KEY, SETUP_TOKEN, RUNTIME_CONFIG_TOKEN,
+  NATS_TOKEN and OAUTH_{GITHUB,GOOGLE}_CLIENT_SECRET in that Secret instead, and
+  restart the backend and ai pods after changing it.
+{{- end }}
+{{- if and .Values.nats.enabled (not .Values.natsToken) (not .Values.secrets.existingSecret) }}
+
+WARNING: natsToken is empty, so NATS has no authentication: any pod that can
+    reach {{ .Values.nats.fullnameOverride }}:4222 can publish to the incident and chat subjects
+    (the chat answers with cluster metadata and spends LLM tokens). Set natsToken
+    and pass -f helm/values-nats-auth.yaml so NATS requires it.
+{{- else if and .Values.nats.enabled (or .Values.natsToken .Values.secrets.existingSecret) }}
+
+  NATS requires the shared token from natsToken (NATS_TOKEN). After changing it,
+  restart NATS as well as the backend and ai pods:
+    kubectl rollout restart statefulset/{{ .Values.nats.fullnameOverride }} -n {{ .Release.Namespace }}
 {{- end }}
 
 External agent clusters send heartbeats to POST /api/agent/v1/heartbeat on the

@@ -80,7 +80,10 @@ _ACTION_GUIDANCE = {
 }
 
 _PARAM_LINES = {
-    "scale_deployment": '- "scale_deployment": {"replicas": <int>} — desired replica count',
+    "scale_deployment": (
+        '- "scale_deployment": {"replicas": <int from 1 to 100>} — desired replica count; never 0 '
+        "(scaling to zero is a human decision), and a scale-up is limited to double the current count"
+    ),
     "patch_resources": (
         '- "patch_resources": {"memory_limit": "<k8s quantity, e.g. 512Mi>", '
         '"cpu_limit": "<k8s quantity, e.g. 500m>"} — at least one of the two is required'

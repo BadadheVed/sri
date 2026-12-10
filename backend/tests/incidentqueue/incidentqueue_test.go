@@ -33,7 +33,7 @@ func TestClient_PublishPendingIncident_DeliversToConsumer(t *testing.T) {
 	ctx := context.Background()
 	url := startTestNATS(t)
 
-	client, err := incidentqueue.NewClient(ctx, url)
+	client, err := incidentqueue.NewClient(ctx, url, "")
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -85,4 +85,55 @@ func TestClient_PublishPendingIncident_DeliversToConsumer(t *testing.T) {
 	if len(got.Signals) != 1 || got.Signals[0].Type != "CrashLoopBackOff" {
 		t.Fatalf("expected 1 CrashLoopBackOff signal in payload, got %+v", got.Signals)
 	}
+}
+
+// startTokenNATS is a real server that, like the chart's NATS with natsToken
+// set, refuses any client that does not present the shared token.
+func startTokenNATS(t *testing.T, token string) string {
+	t.Helper()
+	opts := natstest.DefaultTestOptions
+	opts.Port = -1
+	opts.JetStream = true
+	opts.StoreDir = t.TempDir()
+	opts.Authorization = token
+	srv := natstest.RunServer(&opts)
+	t.Cleanup(srv.Shutdown)
+	return srv.ClientURL()
+}
+
+func TestNewClient_PresentsTheTokenOnlyWhenOneIsConfigured(t *testing.T) {
+	ctx := context.Background()
+	const token = "shared-nats-token"
+
+	t.Run("a server that requires a token accepts the client that has it", func(t *testing.T) {
+		url := startTokenNATS(t, token)
+		client, err := incidentqueue.NewClient(ctx, url, token)
+		if err != nil {
+			t.Fatalf("NewClient with the right token: %v", err)
+		}
+		defer client.Close()
+		inc := correlate.Incident{Namespace: "default", Kind: "Pod", Name: "web-1", GroupKey: "default/Pod/web-1", FirstSeen: time.Now(), LastSeen: time.Now()}
+		if err := client.PublishPendingIncident(ctx, "incident-1", inc); err != nil {
+			t.Fatalf("publish over an authenticated connection: %v", err)
+		}
+	})
+
+	t.Run("a server that requires a token refuses a client with none or the wrong one", func(t *testing.T) {
+		url := startTokenNATS(t, token)
+		for name, tok := range map[string]string{"none": "", "wrong": "not-the-token"} {
+			client, err := incidentqueue.NewClient(ctx, url, tok)
+			if err == nil {
+				client.Close()
+				t.Fatalf("NewClient with %s token connected to a server that requires %q", name, token)
+			}
+		}
+	})
+
+	t.Run("without a token it still connects to an open server (local dev)", func(t *testing.T) {
+		client, err := incidentqueue.NewClient(ctx, startTestNATS(t), "")
+		if err != nil {
+			t.Fatalf("NewClient without a token against an open server: %v", err)
+		}
+		client.Close()
+	})
 }

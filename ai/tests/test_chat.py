@@ -453,6 +453,21 @@ async def test_run_subscribes_on_the_chat_subject_in_the_queue_group_and_answers
     assert [(s["subject"], s["queue"]) for s in nc.subscriptions] == [("sage.chat.request", "ai-chat")]
 
 
+async def test_run_presents_the_nats_token_when_one_is_configured():
+    nc = _FakeNats()
+
+    async def hold(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    connect = AsyncMock(return_value=nc)
+    settings = _settings().model_copy(update={"nats_token": "shared-nats-token"})
+    with patch("ai.chat.nats.connect", connect), patch.object(chat_module, "_wait_forever", hold):
+        with pytest.raises(asyncio.CancelledError):
+            await chat_module.run(settings, None, [], None)
+
+    connect.assert_awaited_once_with("nats://localhost:4222", max_reconnect_attempts=-1, token="shared-nats-token")
+
+
 async def test_run_never_raises_when_nats_is_unreachable(caplog):
     with patch("ai.chat.nats.connect", AsyncMock(side_effect=OSError("no route"))):
         with caplog.at_level(logging.ERROR, logger="ai.chat"):

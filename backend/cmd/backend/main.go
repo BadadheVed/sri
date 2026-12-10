@@ -52,7 +52,7 @@ func main() {
 		slog.Error("invalid SETTINGS_ENCRYPTION_KEY", "error", err)
 		os.Exit(1)
 	}
-	publisher, err := incidentqueue.NewClient(ctx, cfg.NATSURL)
+	publisher, err := incidentqueue.NewClient(ctx, cfg.NATSURL, cfg.NATSToken)
 	if err != nil {
 		slog.Error("connecting to NATS", "error", err)
 		os.Exit(1)

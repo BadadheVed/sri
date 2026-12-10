@@ -271,7 +271,8 @@ func TestScaleDeployment_ResolvesOwnerAndUpdatesReplicaCount(t *testing.T) {
 	clientset := newScaleAwareClientset(deployment, rs, pod)
 	e := execute.NewExecutor(clientset)
 
-	name, err := e.ScaleDeployment(ctx, "default", "web-abc123-xyz", 5)
+	// 2 -> 4 is exactly the scale-up cap (max(2x2, 2+2)).
+	name, err := e.ScaleDeployment(ctx, "default", "web-abc123-xyz", 4)
 	if err != nil {
 		t.Fatalf("ScaleDeployment: %v", err)
 	}
@@ -283,8 +284,136 @@ func TestScaleDeployment_ResolvesOwnerAndUpdatesReplicaCount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get deployment after scale: %v", err)
 	}
-	if updated.Spec.Replicas == nil || *updated.Spec.Replicas != 5 {
-		t.Errorf("expected replicas == 5, got %v", updated.Spec.Replicas)
+	if updated.Spec.Replicas == nil || *updated.Spec.Replicas != 4 {
+		t.Errorf("expected replicas == 4, got %v", updated.Spec.Replicas)
+	}
+}
+
+// scaleFixture is a Deployment "web" running current replicas, its ReplicaSet
+// and a pod, on a scale-aware fake clientset. It returns the clientset and the
+// pod name to scale through.
+func scaleFixture(current int32) (*fake.Clientset, string) {
+	depUID := types.UID("dep-uid-1")
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: depUID},
+		Spec:       appsv1.DeploymentSpec{Replicas: &current},
+	}
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "web-abc123", Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "web", UID: depUID}},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "web-abc123-xyz", Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "web-abc123"}},
+		},
+	}
+	return newScaleAwareClientset(deployment, rs, pod), pod.Name
+}
+
+// scaleUpdates counts the scale-subresource updates the clientset received.
+func scaleUpdates(clientset *fake.Clientset) int {
+	n := 0
+	for _, a := range clientset.Actions() {
+		if a.GetVerb() == "update" && a.GetSubresource() == "scale" {
+			n++
+		}
+	}
+	return n
+}
+
+func replicasOf(t *testing.T, clientset *fake.Clientset) int32 {
+	t.Helper()
+	d, err := clientset.AppsV1().Deployments("default").Get(context.Background(), "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	if d.Spec.Replicas == nil {
+		t.Fatal("deployment has no replicas set")
+	}
+	return *d.Spec.Replicas
+}
+
+// Scale-to-zero is a human decision (the scale_to_zero safety floor), so the
+// executor refuses anything below 1 however it was reached, and never calls
+// UpdateScale.
+func TestScaleDeployment_RefusesBelowOneAndNeverUpdatesTheScale(t *testing.T) {
+	for _, replicas := range []int32{0, -1} {
+		clientset, pod := scaleFixture(3)
+		_, err := execute.NewExecutor(clientset).ScaleDeployment(context.Background(), "default", pod, replicas)
+		if err == nil {
+			t.Fatalf("replicas %d: expected an error, got nil", replicas)
+		}
+		if !strings.Contains(err.Error(), "at least 1") || !strings.Contains(err.Error(), "needs a human") {
+			t.Errorf("replicas %d: error should say the minimum and that it needs a human, got: %v", replicas, err)
+		}
+		if n := scaleUpdates(clientset); n != 0 {
+			t.Errorf("replicas %d: UpdateScale was called %d time(s), want 0", replicas, n)
+		}
+		if got := replicasOf(t, clientset); got != 3 {
+			t.Errorf("replicas %d: deployment changed to %d, want it left at 3", replicas, got)
+		}
+	}
+}
+
+func TestScaleDeployment_AcceptsOne(t *testing.T) {
+	clientset, pod := scaleFixture(3)
+	if _, err := execute.NewExecutor(clientset).ScaleDeployment(context.Background(), "default", pod, 1); err != nil {
+		t.Fatalf("scaling down to 1 is allowed, got: %v", err)
+	}
+	if got := replicasOf(t, clientset); got != 1 {
+		t.Errorf("replicas = %d, want 1", got)
+	}
+}
+
+// A scale-up may not exceed max(2 x current, current + 2) and never 100.
+func TestScaleDeployment_ScaleUpIsBounded(t *testing.T) {
+	cases := map[string]struct {
+		current, want int32
+		ok            bool
+	}{
+		"at the doubling cap":      {current: 10, want: 20, ok: true},
+		"over the doubling cap":    {current: 10, want: 21, ok: false},
+		"at the +2 cap (small)":    {current: 1, want: 3, ok: true},
+		"over the +2 cap (small)":  {current: 1, want: 4, ok: false},
+		"from two, the cap is 4":   {current: 2, want: 4, ok: true},
+		"from two, 5 is too many":  {current: 2, want: 5, ok: false},
+		"from zero, the cap is 2":  {current: 0, want: 2, ok: true},
+		"from zero, 3 is too many": {current: 0, want: 3, ok: false},
+		"never above 100":          {current: 60, want: 101, ok: false},
+		"100 is allowed":           {current: 60, want: 100, ok: true},
+		"1000 is never allowed":    {current: 600, want: 1000, ok: false},
+		"no change is not a scale": {current: 5, want: 5, ok: true},
+		"scale down is not capped": {current: 50, want: 3, ok: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			clientset, pod := scaleFixture(tc.current)
+			_, err := execute.NewExecutor(clientset).ScaleDeployment(context.Background(), "default", pod, tc.want)
+			if tc.ok {
+				if err != nil {
+					t.Fatalf("current %d -> %d should be allowed, got: %v", tc.current, tc.want, err)
+				}
+				if got := replicasOf(t, clientset); got != tc.want {
+					t.Errorf("replicas = %d, want %d", got, tc.want)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("current %d -> %d should be refused", tc.current, tc.want)
+			}
+			if !strings.Contains(err.Error(), "needs a human") {
+				t.Errorf("error should say it needs a human, got: %v", err)
+			}
+			if n := scaleUpdates(clientset); n != 0 {
+				t.Errorf("UpdateScale was called %d time(s) on a refused scale, want 0", n)
+			}
+			if got := replicasOf(t, clientset); got != tc.current {
+				t.Errorf("deployment changed to %d, want it left at %d", got, tc.current)
+			}
+		})
 	}
 }
 
@@ -517,6 +646,69 @@ func TestRollbackDeployment_ReturnsToImmediatelyPreviousRevision(t *testing.T) {
 	}
 	if got := updated.Spec.Template.Spec.Containers[0].Image; got != "app:v2" {
 		t.Errorf("expected rollback to app:v2 (the immediately previous revision), got %s", got)
+	}
+}
+
+// A ReplicaSet's pod template carries the controller's pod-template-hash label,
+// but a Deployment's template must not: `kubectl rollout undo` removes it, and
+// a stale copy shows up as permanent drift for GitOps tools. Every other label
+// on the target template is kept.
+func TestRollbackDeployment_DoesNotCopyThePodTemplateHashLabel(t *testing.T) {
+	ctx := context.Background()
+	depUID := types.UID("dep-uid-1")
+
+	deployment := deploymentFixture("2", "app:v2", depUID)
+	rs1 := replicaSetFixture("web-rev1", "1", "app:v1", depUID)
+	rs1.Spec.Template.Labels = map[string]string{
+		"app":                                  "web",
+		"tier":                                 "frontend",
+		appsv1.DefaultDeploymentUniqueLabelKey: "6d5f7c8b9",
+	}
+	rs2 := replicaSetFixture("web-rev2", "2", "app:v2", depUID)
+	pod := podOwnedByReplicaSet("web-rev2")
+
+	clientset := fake.NewSimpleClientset(deployment, rs1, rs2, pod)
+	if _, err := execute.NewExecutor(clientset).RollbackDeployment(ctx, "default", pod.Name); err != nil {
+		t.Fatalf("RollbackDeployment: %v", err)
+	}
+
+	updated, err := clientset.AppsV1().Deployments("default").Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get deployment after rollback: %v", err)
+	}
+	if got := updated.Spec.Template.Spec.Containers[0].Image; got != "app:v1" {
+		t.Fatalf("expected rollback to app:v1, got %s", got)
+	}
+	labels := updated.Spec.Template.Labels
+	if _, found := labels[appsv1.DefaultDeploymentUniqueLabelKey]; found {
+		t.Errorf("the Deployment template must not carry %s, got labels %v", appsv1.DefaultDeploymentUniqueLabelKey, labels)
+	}
+	if labels["app"] != "web" || labels["tier"] != "frontend" || len(labels) != 2 {
+		t.Errorf("the other template labels must be kept, got %v", labels)
+	}
+
+	// The target ReplicaSet itself is only read, so its template keeps the hash.
+	gotRS, err := clientset.AppsV1().ReplicaSets("default").Get(ctx, "web-rev1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get replicaset: %v", err)
+	}
+	if gotRS.Spec.Template.Labels[appsv1.DefaultDeploymentUniqueLabelKey] != "6d5f7c8b9" {
+		t.Errorf("the target ReplicaSet must be left untouched, got labels %v", gotRS.Spec.Template.Labels)
+	}
+}
+
+// A target template with no labels at all must not panic.
+func TestRollbackDeployment_TargetTemplateWithoutLabelsIsFine(t *testing.T) {
+	ctx := context.Background()
+	depUID := types.UID("dep-uid-1")
+	deployment := deploymentFixture("2", "app:v2", depUID)
+	rs1 := replicaSetFixture("web-rev1", "1", "app:v1", depUID)
+	rs2 := replicaSetFixture("web-rev2", "2", "app:v2", depUID)
+	pod := podOwnedByReplicaSet("web-rev2")
+
+	clientset := fake.NewSimpleClientset(deployment, rs1, rs2, pod)
+	if _, err := execute.NewExecutor(clientset).RollbackDeployment(ctx, "default", pod.Name); err != nil {
+		t.Fatalf("RollbackDeployment: %v", err)
 	}
 }
 

@@ -151,6 +151,15 @@ settingsEncryptionKey: ""
 # using its environment. Use a dedicated value, not diagnosisCallbackToken.
 runtimeConfigToken: ""
 
+# Shared token every NATS client presents (the backend and ai/ send it as
+# NATS_TOKEN). NATS carries incident data and the cluster chat, so without it any
+# pod that can reach sage-nats can publish to those subjects. Empty = no NATS
+# authentication (local development). The bundled NATS only requires it when you
+# also pass `-f helm/values-nats-auth.yaml` (a chart value cannot set another
+# chart's values; the chart fails to render if only one of the two is set).
+# With secrets.existingSecret, put NATS_TOKEN in that Secret instead.
+natsToken: ""
+
 # Name shown for the cluster SAGE itself runs in.
 clusterName: in-cluster
 

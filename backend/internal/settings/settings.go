@@ -38,6 +38,10 @@ type Settings struct {
 	TopologyWSToken        string
 	NATSURL                string
 	DiagnosisCallbackToken string
+	// NATSToken is the shared token NATS requires of every client (Helm
+	// natsToken). Optional: empty connects without authentication, for local
+	// development. Never logged.
+	NATSToken string
 	// RuntimeConfigToken guards GET /internal/runtime-config, which hands ai/
 	// the stored LLM credentials. Optional: empty disables the route (404).
 	// Deliberately not DiagnosisCallbackToken, so that token cannot read it.
@@ -106,6 +110,7 @@ func Load() Settings {
 		MCPReadonlyToken:       getenv("MCP_READONLY_TOKEN", ""),
 		TopologyWSToken:        getenv("TOPOLOGY_WS_TOKEN", ""),
 		NATSURL:                getenv("NATS_URL", ""),
+		NATSToken:              getenvTrim("NATS_TOKEN"),
 		DiagnosisCallbackToken: getenv("DIAGNOSIS_CALLBACK_TOKEN", ""),
 		RuntimeConfigToken:     getenv("RUNTIME_CONFIG_TOKEN", ""),
 		MetricsPollInterval:    seconds(getenv("METRICS_POLL_INTERVAL_SECONDS", "15")),

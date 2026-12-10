@@ -101,3 +101,16 @@ func TestIsApprovalOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestScaleUpLimit_IsTheLargerOfDoubleAndPlusTwoAndNeverAboveTheMax(t *testing.T) {
+	for current, want := range map[int32]int32{
+		0: 2, 1: 3, 2: 4, 3: 6, 10: 20, 49: 98, 50: 100, 51: 100, 100: 100, 600: 100, 2_000_000_000: 100,
+	} {
+		if got := analyze.ScaleUpLimit(current); got != want {
+			t.Errorf("ScaleUpLimit(%d) = %d, want %d", current, got, want)
+		}
+	}
+	if analyze.ScaleMinReplicas != 1 || analyze.ScaleMaxReplicas != 100 {
+		t.Errorf("scale range = %d..%d, want 1..100 (ai/ai/investigate.py mirrors it)", analyze.ScaleMinReplicas, analyze.ScaleMaxReplicas)
+	}
+}

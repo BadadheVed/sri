@@ -961,17 +961,19 @@ func TestReconciler_OnDiagnosis_RemediationCapAppliesToScaleDeploymentNotJustRes
 }
 
 // TestReconciler_OnDiagnosis_OutOfRangeReplicasAbortsWithoutExecuting proves
-// execute()'s scale_deployment case rejects a replicas value outside the
-// sane [0, 1000] range before ever converting it to int32 or calling
-// ScaleDeployment — guarding against a negative or absurdly large value
-// (neither of which intParam itself rejects) becoming an unintended replica
-// count sent to a real cluster.
+// a replicas value outside the valid [1, 100] range (0 included: scale-to-zero
+// is a human decision) never reaches ScaleDeployment — guarding against a
+// zero, negative or absurdly large value (none of which intParam itself
+// rejects) becoming an unintended replica count sent to a real cluster. The
+// escalation and audit side is covered in scale_params_test.go.
 func TestReconciler_OnDiagnosis_OutOfRangeReplicasAbortsWithoutExecuting(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		replicas float64
 	}{
+		{"zero", 0},
 		{"negative", -1},
+		{"just above the max", 101},
 		{"excessively large", 1e10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

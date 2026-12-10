@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from langchain_core.exceptions import ModelAPIError, ModelAuthenticationError
 
-from ai.consumer import _process_message, handle_message
+from ai.consumer import _process_message, handle_message, run
 from ai.models import PendingIncident, SignalPayload
 from ai.settings import Settings
 from ai.usage import UsageMeter
@@ -151,3 +151,20 @@ async def test_handle_message_gives_diagnose_one_process_wide_meter_and_the_conf
     assert isinstance(first["meter"], UsageMeter)
     assert first["meter"] is second["meter"]  # the same counter for every incident, so the budget is shared
     assert first["daily_token_budget"] == second["daily_token_budget"] == 123456
+
+
+async def test_run_connects_to_nats_without_a_token_when_none_is_configured():
+    connect = AsyncMock(side_effect=RuntimeError("stop after connect"))
+    with patch("ai.consumer.nats.connect", connect):
+        with pytest.raises(RuntimeError, match="stop after connect"):
+            await run(_settings(), model=None, tools=[], prompt_client=None)
+    connect.assert_awaited_once_with("nats://localhost:4222")
+
+
+async def test_run_presents_the_nats_token_when_one_is_configured():
+    connect = AsyncMock(side_effect=RuntimeError("stop after connect"))
+    settings = _settings().model_copy(update={"nats_token": "shared-nats-token"})
+    with patch("ai.consumer.nats.connect", connect):
+        with pytest.raises(RuntimeError, match="stop after connect"):
+            await run(settings, model=None, tools=[], prompt_client=None)
+    connect.assert_awaited_once_with("nats://localhost:4222", token="shared-nats-token")

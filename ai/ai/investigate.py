@@ -86,6 +86,12 @@ def _record_usage(incident: PendingIncident, state: dict[str, Any] | None, meter
         meter.record(input_tokens + output_tokens)
 
 
+# The scale_deployment range, mirrored from backend/internal/analyze
+# (ScaleMinReplicas, ScaleMaxReplicas), which reconcile and the executor
+# enforce again. 0 is deliberately out: scale-to-zero needs a human.
+_SCALE_REPLICAS_MIN = 1
+_SCALE_REPLICAS_MAX = 100
+
 # The loosen_probes bounds, mirrored from backend/internal/execute (which
 # enforces them again): probe name and the allowed range of each timing field.
 _PROBES = ("liveness", "readiness", "startup")
@@ -138,8 +144,14 @@ def _validate_action_params(action: str, params: Any) -> dict[str, Any] | None:
         replicas = params.get("replicas")
         # bool is a subclass of int in Python, so isinstance(True, int) is
         # True — excluded explicitly so {"replicas": true} doesn't silently
-        # pass as replicas=1.
-        if not isinstance(replicas, int) or isinstance(replicas, bool) or replicas < 0:
+        # pass as replicas=1. Scale-to-zero is a human decision (it is what the
+        # scale_to_zero safety-floor entry is for), so 0 is invalid here and the
+        # whole diagnosis is clamped to "none"; backend/ checks the same range
+        # (and the scale-up bound against the live count) again.
+        if (
+            not isinstance(replicas, int) or isinstance(replicas, bool)
+            or not _SCALE_REPLICAS_MIN <= replicas <= _SCALE_REPLICAS_MAX
+        ):
             return None
         return {"replicas": replicas}
     if action == "patch_resources":

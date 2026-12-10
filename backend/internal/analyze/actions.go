@@ -10,6 +10,24 @@ const (
 	ActionNone               = "none"
 )
 
+// The scale_deployment range, defined once: reconcile rejects a value outside
+// it before the gate, and the executor refuses it again against the live
+// replica count. ai/ai/investigate.py mirrors it. 0 is deliberately out of
+// range: scale-to-zero is a human decision (the scale_to_zero safety-floor
+// entry), so no automatic path may reach it.
+const (
+	ScaleMinReplicas = 1
+	ScaleMaxReplicas = 100
+)
+
+// ScaleUpLimit is the most replicas a Deployment now running current may be
+// scaled to in one step: max(2 x current, current + 2), and never more than
+// ScaleMaxReplicas. Scaling down, or to the same count, is never limited by it.
+func ScaleUpLimit(current int32) int32 {
+	limit := max(2*int64(current), int64(current)+2)
+	return int32(min(limit, ScaleMaxReplicas))
+}
+
 // ActionSpec is the one definition of a remediation action. The policy list,
 // settings validation, the Settings page labels and the actions ai/ may
 // recommend are all derived from Catalog.

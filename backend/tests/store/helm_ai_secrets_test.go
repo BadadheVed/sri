@@ -13,7 +13,7 @@ import (
 // must therefore list the few secret keys it reads one by one rather than load
 // the whole Secret with envFrom.
 var (
-	aiSecretKeys = []string{"DIAGNOSIS_CALLBACK_TOKEN", "MCP_READONLY_TOKEN", "LLM_API_KEY", "RUNTIME_CONFIG_TOKEN", "LANGFUSE_SECRET_KEY"}
+	aiSecretKeys = []string{"DIAGNOSIS_CALLBACK_TOKEN", "MCP_READONLY_TOKEN", "LLM_API_KEY", "RUNTIME_CONFIG_TOKEN", "LANGFUSE_SECRET_KEY", "NATS_TOKEN"}
 	// Keys only the backend (or migration) may see.
 	backendOnlyKeys = []string{
 		"SETTINGS_ENCRYPTION_KEY", "SETUP_TOKEN", "DATABASE_URL", "OAUTH_GITHUB_CLIENT_SECRET", "OAUTH_GOOGLE_CLIENT_SECRET",

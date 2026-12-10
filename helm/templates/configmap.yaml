@@ -1,3 +1,4 @@
+{{- include "sage.natsAuthCheck" . -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:

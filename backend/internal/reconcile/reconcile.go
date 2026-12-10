@@ -310,6 +310,15 @@ func (r *Reconciler) OnDiagnosis(ctx context.Context, incidentID string, diag an
 		return
 	}
 
+	// Also before recordRemediationAttempt, and before the gate: a value the
+	// action can never accept (scale_deployment to 0 or to 1000, say) is
+	// escalated to a human, not silently logged and dropped by execute, and it
+	// does not use up the cap either.
+	if err := validateActionParams(&diag); err != nil {
+		r.rejectInvalidParams(ctx, incident, incidentID, &diag, err)
+		return
+	}
+
 	// diag.RecommendedAction is never analyze.ActionNone here — that case
 	// already returned above via handleNoActionDiagnosis — so the cap
 	// applies to every auto-remediation action, not just restart_pod.
@@ -546,6 +555,37 @@ func (r *Reconciler) rejectDisabledAction(ctx context.Context, incident correlat
 	}
 }
 
+// rejectInvalidParams handles a diagnosis whose action_params the action can
+// never accept, for example scale_deployment with replicas 0: scale-to-zero is
+// a human decision, so it is not clamped and run but audited and escalated on
+// Slack like the no-action and disabled-action cases. Nothing executes, no
+// action row is created and nothing is parked for approval. The caller has
+// already marked the incident as diagnosed, so a redelivered callback never
+// reaches here twice.
+func (r *Reconciler) rejectInvalidParams(ctx context.Context, incident correlate.Incident, incidentID string, diagnosis *analyze.Diagnosis, reason error) {
+	action := diagnosis.RecommendedAction
+	slog.Warn("recommended action has invalid params, not executing",
+		"incident_id", incidentID, "action", action, "namespace", incident.Namespace, "name", incident.Name, "reason", reason)
+
+	if err := r.store.WriteAudit(ctx, incidentID, "action_rejected_invalid_params", map[string]any{
+		"action": action, "reason": reason.Error(), "params": diagnosis.ActionParams,
+	}); err != nil {
+		slog.Error("WriteAudit failed", "incident_id", incidentID, "error", err)
+	}
+
+	ts, err := r.slack.PostNotification(ctx, slackapproval.NotificationRequest{
+		IncidentID: incidentID, ActionID: "",
+		FailureMode: diagnosis.FailureMode,
+		Action:      "none — " + FormatActionParams(action, diagnosis.ActionParams) + " has invalid params (" + reason.Error() + "), nothing was run; manual intervention required",
+		Namespace:   incident.Namespace, Name: incident.Name, Outcome: "invalid_params",
+	})
+	if err != nil {
+		slog.Error("PostNotification failed", "incident_id", incidentID, "error", err)
+	} else {
+		slog.Info("invalid-params alert posted to Slack", "incident_id", incidentID, "slack_ts", ts)
+	}
+}
+
 // suppressRemediation records that auto-remediation has given up on
 // incident's object after limit attempts, and alerts a human via Slack — an
 // object that still needs remediating after that many tries has a permanent
@@ -645,14 +685,11 @@ func (r *Reconciler) execute(ctx context.Context, incident correlate.Incident, d
 	case analyze.ActionRestartPod:
 		return "", r.restarter.RestartPod(ctx, incident.Namespace, incident.Name)
 	case analyze.ActionScaleDeployment:
-		replicas, err := intParam(diagnosis.ActionParams, "replicas")
+		replicas, err := scaleReplicasParam(diagnosis.ActionParams)
 		if err != nil {
 			return "", fmt.Errorf("scale_deployment: %w", err)
 		}
-		if replicas < 0 || replicas > 1000 {
-			return "", fmt.Errorf("scale_deployment: replicas %d out of sane range [0, 1000]", replicas)
-		}
-		return r.restarter.ScaleDeployment(ctx, incident.Namespace, incident.Name, int32(replicas))
+		return r.restarter.ScaleDeployment(ctx, incident.Namespace, incident.Name, replicas)
 	case analyze.ActionPatchResources:
 		memoryLimit, _ := diagnosis.ActionParams["memory_limit"].(string)
 		cpuLimit, _ := diagnosis.ActionParams["cpu_limit"].(string)
@@ -673,6 +710,35 @@ func (r *Reconciler) execute(ctx context.Context, incident correlate.Incident, d
 	default:
 		return "", fmt.Errorf("unrecognized recommended_action %q", diagnosis.RecommendedAction)
 	}
+}
+
+// validateActionParams checks the params of a diagnosis the pipeline is about
+// to gate, for the actions whose params can be refused outright. nil means
+// nothing is known to be wrong; execute still extracts and checks its own.
+func validateActionParams(diagnosis *analyze.Diagnosis) error {
+	if diagnosis.RecommendedAction == analyze.ActionScaleDeployment {
+		_, err := scaleReplicasParam(diagnosis.ActionParams)
+		return err
+	}
+	return nil
+}
+
+// scaleReplicasParam extracts and range-checks scale_deployment's replicas: a
+// whole number from analyze.ScaleMinReplicas to analyze.ScaleMaxReplicas. 0 is
+// out on purpose, since scale-to-zero is a human decision (the scale_to_zero
+// safety floor). The executor checks the scale-up bound against the live count.
+func scaleReplicasParam(params map[string]any) (int32, error) {
+	if f, isFloat := params["replicas"].(float64); isFloat && f != math.Trunc(f) {
+		return 0, fmt.Errorf("replicas %v is not a whole number", f)
+	}
+	n, err := intParam(params, "replicas")
+	if err != nil {
+		return 0, err
+	}
+	if n < analyze.ScaleMinReplicas || n > analyze.ScaleMaxReplicas {
+		return 0, fmt.Errorf("replicas %d is outside %d..%d (scaling to zero needs a human)", n, analyze.ScaleMinReplicas, analyze.ScaleMaxReplicas)
+	}
+	return int32(n), nil
 }
 
 // intParam extracts an int out of a JSON-decoded action_params map.

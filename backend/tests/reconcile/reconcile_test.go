@@ -31,18 +31,25 @@ import (
 
 // countingRestarter is a test-local reconcile.Remediator that records how
 // many times RestartPod was invoked per (namespace, name), plus how each of
-// the three Deployment-targeting methods were invoked.
+// the four Deployment-targeting methods were invoked.
 type countingRestarter struct {
 	mu             sync.Mutex
 	counts         map[string]int   // existing restart_pod call counts, unchanged behavior
 	scaled         map[string]int32 // last replicas requested, keyed by "namespace/podName"
 	patched        []patchCall
 	rolledBack     map[string]int
+	rolloutRestart map[string]int
+	loosened       []loosenCall
 	deploymentName string // returned by every Deployment-targeting method; settable per test, empty is a valid default
 	failWith       error  // when non-nil, every Deployment-targeting method returns this error instead
 }
 
 type patchCall struct{ MemoryLimit, CPULimit string }
+
+type loosenCall struct {
+	Namespace, Pod, Probe string
+	Changes               map[string]int32
+}
 
 func newCountingRestarter() *countingRestarter {
 	return &countingRestarter{counts: make(map[string]int)}
@@ -94,6 +101,29 @@ func (c *countingRestarter) RollbackDeployment(_ context.Context, namespace, pod
 		c.rolledBack = map[string]int{}
 	}
 	c.rolledBack[namespace+"/"+podName]++
+	return c.deploymentName, nil
+}
+
+func (c *countingRestarter) RolloutRestart(_ context.Context, namespace, podName string) (string, error) {
+	if c.failWith != nil {
+		return "", c.failWith
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.rolloutRestart == nil {
+		c.rolloutRestart = map[string]int{}
+	}
+	c.rolloutRestart[namespace+"/"+podName]++
+	return c.deploymentName, nil
+}
+
+func (c *countingRestarter) LoosenProbes(_ context.Context, namespace, podName, probe string, changes map[string]int32) (string, error) {
+	if c.failWith != nil {
+		return "", c.failWith
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.loosened = append(c.loosened, loosenCall{Namespace: namespace, Pod: podName, Probe: probe, Changes: changes})
 	return c.deploymentName, nil
 }
 
@@ -172,8 +202,12 @@ func (f *flakyPublisher) callCount() int {
 
 func TestWatcherToReconciler_HealsCrashLoopInAutoMode(t *testing.T) {
 	ctx := context.Background()
+	isController := true
 	crashingPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: "default", Labels: map[string]string{"app": "web"}},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "web-1", Namespace: "default", Labels: map[string]string{"app": "web"},
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "web-abc123", Controller: &isController}},
+		},
 	}
 	healthyReplacement := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "web-2", Namespace: "default", Labels: map[string]string{"app": "web"}},
@@ -201,7 +235,7 @@ func TestWatcherToReconciler_HealsCrashLoopInAutoMode(t *testing.T) {
 		if err := executor.RestartPod(ctx, input.Namespace, input.Name); err != nil {
 			return nil, restartPodOutput{}, err
 		}
-		return nil, restartPodOutput{Status: "deleted"}, nil
+		return nil, restartPodOutput{Status: "evicted"}, nil
 	})
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server { return mcpServer }, nil)
 	ts := httptest.NewServer(mcpauth.RequireBearerToken("test-token", mcpHandler))
@@ -750,6 +784,50 @@ func TestReconciler_OnDiagnosis_RollbackDeploymentDispatches(t *testing.T) {
 
 	if got := restarter.rolledBack["default/web-1"]; got != 1 {
 		t.Fatalf("expected RollbackDeployment called exactly once for default/web-1, got %d (rolledBack: %+v)", got, restarter.rolledBack)
+	}
+}
+
+// TestReconciler_OnDiagnosis_RolloutRestartDispatchesAndVerifiesTheRollout
+// proves execute() dispatches rollout_restart to Remediator.RolloutRestart and
+// that the result is verified with the Deployment rollout check (the same one
+// rollback_deployment uses), not the pod-by-label check.
+func TestReconciler_OnDiagnosis_RolloutRestartDispatchesAndVerifiesTheRollout(t *testing.T) {
+	ctx := context.Background()
+	replicas := int32(2)
+	clientset := fake.NewSimpleClientset(&appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+		Spec:       appsv1.DeploymentSpec{Replicas: &replicas},
+		Status:     appsv1.DeploymentStatus{UpdatedReplicas: 2, ReadyReplicas: 2},
+	})
+	memStore := store.NewMemoryStore()
+	restarter := &countingRestarter{deploymentName: "web"}
+	publisher := &fakePublisher{}
+	slackClient := slackapproval.NewClient("xoxb-test", "#sre-approvals", "signing-secret", http.DefaultClient)
+	slackClient.APIBaseURL = "http://127.0.0.1:0"
+
+	r := reconcile.New(memStore, restarter, publisher, slackClient, clientset, gate.ModeAuto, 60*time.Second, 2*time.Second)
+
+	r.OnSignal(ctx, signal.Signal{
+		Source: signal.SourceK8sEvent, Type: "CrashLoopBackOff",
+		Namespace: "default", Kind: "Pod", Name: "web-1",
+		Labels: map[string]string{"app": "web"}, Timestamp: time.Now(),
+	})
+	r.OnDiagnosis(ctx, publisher.dispatchedID(), analyze.Diagnosis{
+		FailureMode: "CrashLoopBackOff", RecommendedAction: analyze.ActionRolloutRestart, Confidence: 0.9,
+		ActionParams: map[string]any{},
+	})
+
+	if got := restarter.rolloutRestart["default/web-1"]; got != 1 {
+		t.Fatalf("expected RolloutRestart called exactly once for default/web-1, got %d (%+v)", got, restarter.rolloutRestart)
+	}
+	var resolved bool
+	for _, action := range memStore.Actions {
+		if action.Status == "verified" && action.Outcome == "resolved" {
+			resolved = true
+		}
+	}
+	if !resolved {
+		t.Fatalf("expected a verified/resolved action once the Deployment rolled out, got: %+v", memStore.Actions)
 	}
 }
 

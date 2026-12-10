@@ -53,9 +53,13 @@ spec:
                 echo "waiting for postgres to become ready... ($i/30)"
                 sleep 2
               done
-              psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f /migrations/0001_init.sql
-              psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f /migrations/0002_pending_diagnosis.sql
-              psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f /migrations/0003_dead_letter_dispatches.sql
+              # Every migration is idempotent (IF NOT EXISTS), so the whole set
+              # is re-applied on each upgrade. The zero-padded numeric prefix
+              # makes the glob's lexical order the apply order.
+              for f in /migrations/*.sql; do
+                echo "applying $f"
+                psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
+              done
           env:
             - name: DATABASE_URL
               valueFrom:

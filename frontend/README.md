@@ -1,50 +1,138 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# SAGE frontend
 
-## Getting Started
+SAGE (Self-healing Autonomous Guardian Engine) watches a Kubernetes cluster, diagnoses
+failures with a read-only AI, and applies a fix only when the settings allow it. This
+is its web app: incidents, clusters, live topology and settings. It is a Next.js 16 app
+(React 19, Tailwind 4) that talks to the SAGE Go backend through its own server.
 
-First, run the development server:
+## Pages and who can open them
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+The proxy and the signed-in layout check the session. "Signed in" means any role. Admins
+can change things; viewers see the same pages read-only.
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+| Route | Access | What it shows |
+| --- | --- | --- |
+| `/` | Anyone | Shows nothing itself. Redirects to `/overview` when a session cookie is present, otherwise to `/sign-in`. |
+| `/sign-in` | Anyone (signed-in users are sent to `/overview`) | Sign in. |
+| `/sign-up` | Anyone (signed-in users are sent to `/overview`) | Create an account. Sign-up is open only when the backend allows it. New accounts are viewers. The first account is created with the setup token and becomes admin. |
+| `/overview` | Signed in | Incident summary for the selected cluster. |
+| `/incidents` | Signed in | Incident list with filters. |
+| `/incidents/[id]` | Signed in | One incident: its facts and timeline. |
+| `/topology` | Signed in | Live service graph. Needs `NEXT_PUBLIC_TOPOLOGY_WS_URL` and a backend with topology enabled. |
+| `/clusters` | Signed in | Registered clusters. Connecting a cluster is admin-only. |
+| `/clusters/new` | Signed in; viewers see a notice | Connect-a-cluster wizard. Admin only. |
+| `/clusters/[id]` | Signed in | Cluster detail. Rotating the token and deleting the cluster are admin-only. |
+| `/settings` | Signed in | Redirects to `/settings/remediation`. |
+| `/settings/remediation` | Signed in; editing is admin-only | Mode (`auto` or `manual`) and limits. |
+| `/settings/permissions` | Signed in; editing is admin-only | Read-only tools, fixes SAGE may run, and the locked safety floor. |
+| `/settings/credentials` | Admins see API keys and integrations; viewers see a notice | API keys and integrations. |
+| Any other address | Anyone | Themed "Page not found". |
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+The active cluster is kept in the `cluster` query parameter, so it survives navigation.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Environment variables
 
-## Learn More
+Copy `.env.local.example` to `.env.local` and edit it. `BACKEND_URL` has a default in the code; `NEXT_PUBLIC_TOPOLOGY_WS_URL` has none.
 
-To learn more about Next.js, take a look at the following resources:
+| Variable | Read by | Purpose |
+| --- | --- | --- |
+| `BACKEND_URL` | The Next.js server only | Where `/api/*` requests are forwarded. Default `http://localhost:8080`. It must be an `http` or `https` URL. It is never sent to the browser, so it has no `NEXT_PUBLIC_` prefix. |
+| `NEXT_PUBLIC_TOPOLOGY_WS_URL` | The browser | The backend's topology WebSocket, for example `ws://localhost:8080/ws/topology`. Not a secret. If it is unset, `/topology` says live topology is not configured. |
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+`NEXT_PUBLIC_*` values are inlined at `next build`, so changing `NEXT_PUBLIC_TOPOLOGY_WS_URL` needs a rebuild. `BACKEND_URL` is read at runtime and does not.
+An `https` page cannot open a `ws://` URL, so behind TLS use `wss://`.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Running locally
 
-## Deploy on Vercel
+1. Start the backend on port 8080 (`BACKEND_HTTP_ADDR` defaults to `:8080`). For local
+   plain HTTP, set these on the backend:
+   - `ALLOWED_ORIGINS=http://localhost:3000`, so the origin check accepts the frontend.
+     Browser requests going through the proxy and the topology WebSocket both need it.
+   - `COOKIE_SECURE=false`, because cookies marked `Secure` are not sent over plain HTTP.
+2. Start the frontend:
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+   ```bash
+   cd frontend
+   cp .env.local.example .env.local
+   npm install
+   npm run dev
+   ```
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+3. Open <http://localhost:3000>. With no accounts yet, the sign-up page asks for the
+   setup token. The backend generates it at boot and logs it once, labelled
+   `first-run setup token`, while no admin exists. If you set `SETUP_TOKEN` on the
+   backend, use that value instead. Whoever creates the first account becomes the admin.
 
-## Topology prototype
+## Scripts
 
-`/topology` shows a live service graph (React Flow) streamed from the backend websocket.
-Copy `.env.local.example` to `.env.local` and set `NEXT_PUBLIC_TOPOLOGY_WS_URL` and
-`NEXT_PUBLIC_TOPOLOGY_TOKEN` (dev-only; the token is exposed to the browser). The token must
-equal the backend's `TOPOLOGY_WS_TOKEN` (helm value `topologyWsToken`), a dedicated token that is
-deliberately not `MCP_READONLY_TOKEN`; with it unset the backend disables `/ws/topology` (404).
-The page lists all namespaces, auto-selects the first, and re-subscribes as you toggle checkboxes.
-The namespace list is refreshed live when namespaces or their service counts change.
-Edges come from Beyla's client-side HTTP request counts: `errors_per_second` is the rate of 5xx
-responses seen by the caller (each call counted once, so it never exceeds `requests_per_second`).
-Server addresses that do not resolve to a cluster Service or pod show up as `external/<host>`
-stub nodes.
+| Command | What it does |
+| --- | --- |
+| `npm run dev` | Development server on port 3000. |
+| `npm run build` | Production build. |
+| `npm start` | Serves the production build. Run `npm run build` first. |
+| `npm test` | Jest unit and component tests. |
+| `npm run lint` | ESLint (`eslint.config.mjs`). |
+
+## How the API proxy works
+
+The browser never calls the backend directly. Every API call goes to the frontend's own
+origin, and the frontend forwards it.
+
+- `app/api/[...path]/route.ts` forwards `GET`, `POST`, `PUT`, `PATCH` and `DELETE` to
+  `BACKEND_URL` under `/api/`. Only that prefix can be reached. Other backend paths, such
+  as `/ws` and `/slack`, cannot be addressed through it.
+- Path segments may contain only letters, digits and `. _ ~ -`. Encoded characters, `.` and
+  `..` are refused, so a request cannot change which backend path it reaches.
+- Only a short list of request headers is forwarded (cookie, content-type, accept, origin,
+  user-agent, accept-language and x-forwarded-for). `Origin` is passed unchanged, because
+  the backend's origin check compares it to `ALLOWED_ORIGINS`.
+- Request bodies are capped at 1 MiB, and the upstream call times out after 15 seconds.
+  Redirects are not followed; they go back to the browser.
+- `proxy.ts` runs before pages load. It sends `/` to `/overview` when a session cookie
+  is present and to `/sign-in` when it is not, and sends visitors without a session cookie
+  to `/sign-in` from every page behind sign-in. It checks only that the cookie exists. The
+  signed-in layout then asks the backend (`GET /api/auth/me`) whether the session is valid,
+  so an expired cookie goes `/` → `/overview` → `/sign-in`.
+
+Why it is built this way:
+
+- **Same origin, no CORS.** The browser talks to one origin, so there is no cross-origin
+  setup, and the backend's HttpOnly session cookie passes straight through the proxy.
+- **The backend address stays server-side.** It is read at runtime, so changing it needs
+  no rebuild and no public variable.
+- **Little is forwarded.** The proxy is reachable by anyone who can reach the frontend, so
+  it allows only the methods, paths and headers listed above.
+
+Live topology is the one exception. The browser first asks the proxy for a single-use
+ticket (`POST /api/topology/ticket`), then opens the WebSocket to `NEXT_PUBLIC_TOPOLOGY_WS_URL`
+directly with `?ticket=`. A new ticket is requested for every connection attempt, including
+reconnects. If the server has topology switched off, the page says so and offers "Try again".
+
+The proxy does not forward `Authorization`, so cluster agents send their heartbeat directly to the backend, not through this web app. The Helm chart does not deploy the web app or expose that route yet.
+
+## Theming
+
+- Two full themes, dark and light, defined as colour tokens on `:root` in
+  `app/globals.css`. Components use token classes only, never raw colours.
+- The toggle in the header has three choices: System, Light and Dark. System is the
+  default. It follows the OS, and with no light preference it shows dark.
+- The choice is saved in `localStorage` under `sage-theme`. A small script in
+  `app/layout.tsx` sets the theme before first paint. Other open tabs follow the change.
+- Forced-colours mode (Windows high contrast) keeps checkbox and switch state visible.
+
+## Limits
+
+These are the current limits of the software. They are not hidden in the UI.
+
+- **Remote clusters only register and wait.** The agent that would run inside a remote
+  cluster is not built yet, so a remote cluster can be registered but SAGE gets no data
+  from it. The connect wizard waits for its first heartbeat.
+- **Slack approval is recorded, not acted on.** An approval or rejection is stored on the
+  incident, but it does not resume the held fix.
+- **Read-tool toggles are advisory.** The "Look" permissions are enforced only by the AI
+  service. The read-only tool server does not enforce them.
+- **The safety floor is locked.** Deleting volumes, scaling a workload to zero and deleting
+  a node always need a person, in every mode. The settings screen shows them as locked and
+  no setting changes that.
+- **Manual mode holds every enabled fix** for approval; fixes switched off in Settings are
+  skipped. In auto mode only the fixes enabled in Settings run.

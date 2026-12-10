@@ -8,6 +8,8 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -15,9 +17,25 @@ import (
 	"sre-platform/backend/internal/topology"
 )
 
-// TopologyWSOptions tunes the /ws/topology connection lifecycle. Zero fields
-// take the defaults below.
+// TicketRedeemer spends a single-use ticket and says which user it was minted
+// for (satisfied by *wsticket.Store). A typed-nil *wsticket.Store must not be
+// passed: leave the field unset instead.
+type TicketRedeemer interface {
+	Redeem(ticket string) (userID string, ok bool)
+}
+
+// TopologyWSOptions tunes the /ws/topology connection lifecycle and how it
+// authenticates. Zero fields take the defaults below.
 type TopologyWSOptions struct {
+	// Tickets, when set, lets a request authenticate with ?ticket= (single
+	// use, minted by POST /api/topology/ticket) in addition to the legacy
+	// ?token=.
+	Tickets TicketRedeemer
+	// AllowedOrigins are browser origins accepted besides the request's own
+	// host (the ALLOWED_ORIGINS setting). A request with no Origin header is
+	// not a browser and is accepted.
+	AllowedOrigins []string
+
 	// WriteTimeout bounds every write; a client that cannot accept a frame
 	// within it is considered stuck and disconnected.
 	WriteTimeout time.Duration
@@ -64,9 +82,11 @@ func (o TopologyWSOptions) withDefaults() TopologyWSOptions {
 }
 
 type topologyWSHandler struct {
-	hub   *topology.Hub
-	token string
-	opts  TopologyWSOptions
+	hub      *topology.Hub
+	token    string
+	opts     TopologyWSOptions
+	allowed  map[string]bool
+	upgrader websocket.Upgrader
 }
 
 // NewTopologyWSHandler serves the topology stream, authenticating the
@@ -79,7 +99,53 @@ func NewTopologyWSHandler(hub *topology.Hub, token string) http.Handler {
 // NewTopologyWSHandlerWithOptions is NewTopologyWSHandler with tunable
 // timeouts (used by tests).
 func NewTopologyWSHandlerWithOptions(hub *topology.Hub, token string, opts TopologyWSOptions) http.Handler {
-	return &topologyWSHandler{hub: hub, token: token, opts: opts.withDefaults()}
+	h := &topologyWSHandler{hub: hub, token: token, opts: opts.withDefaults(), allowed: map[string]bool{}}
+	for _, o := range opts.AllowedOrigins {
+		h.allowed[normalizeOrigin(o)] = true
+	}
+	// The upgrader re-checks the origin itself, so the policy holds even if
+	// ServeHTTP is changed to upgrade earlier.
+	h.upgrader = websocket.Upgrader{CheckOrigin: h.originOK}
+	return h
+}
+
+func normalizeOrigin(o string) string {
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(o), "/"))
+}
+
+// originOK implements the WebSocket origin policy. Browsers always send
+// Origin on a WebSocket handshake, and a page on another site can open a
+// socket to us with the visitor's network position, so a browser request must
+// come from our own host or an allowlisted origin. A request without Origin
+// is a script, curl or a test, which can send any header anyway.
+func (h *topologyWSHandler) originOK(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	if origin == "null" {
+		return false
+	}
+	if h.allowed[normalizeOrigin(origin)] {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+// authenticated spends a ticket or compares the legacy token. Neither value is
+// ever logged.
+func (h *topologyWSHandler) authenticated(r *http.Request) bool {
+	q := r.URL.Query()
+	if ticket := q.Get("ticket"); ticket != "" && h.opts.Tickets != nil {
+		if _, ok := h.opts.Tickets.Redeem(ticket); ok {
+			return true
+		}
+	}
+	return tokenOK(q.Get("token"), h.token)
 }
 
 // tokenOK compares in constant time. An unconfigured (empty) expected token
@@ -97,12 +163,19 @@ type topologyClientMessage struct {
 }
 
 func (h *topologyWSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !tokenOK(r.URL.Query().Get("token"), h.token) {
-		slog.Warn("topology ws: rejected request with missing or invalid token", "remote_addr", r.RemoteAddr)
-		http.Error(w, "missing or invalid token", http.StatusUnauthorized)
+	// Origin first: a request from a foreign page must not spend a ticket,
+	// and must be refused whatever it presents.
+	if !h.originOK(r) {
+		slog.Warn("topology ws: rejected request from a disallowed origin", "remote_addr", r.RemoteAddr, "origin", r.Header.Get("Origin"))
+		http.Error(w, "origin not allowed", http.StatusForbidden)
 		return
 	}
-	conn, err := upgrader.Upgrade(w, r, nil)
+	if !h.authenticated(r) {
+		slog.Warn("topology ws: rejected request with missing or invalid credentials", "remote_addr", r.RemoteAddr)
+		http.Error(w, "missing or invalid ticket or token", http.StatusUnauthorized)
+		return
+	}
+	conn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		slog.Warn("topology ws: upgrade failed", "remote_addr", r.RemoteAddr, "error", err)
 		return

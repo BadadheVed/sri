@@ -9,7 +9,7 @@ metadata:
 # Read-only, cluster-wide: backend/ watches Events and reads Pods across the
 # whole cluster to detect and correlate incidents, and reads Deployments to
 # verify a rollout succeeded after a remediation (scale_deployment,
-# patch_resources, rollback_deployment). It also watches Services and
+# patch_resources, rollback_deployment, rollout_restart). It also watches Services and
 # Namespaces cluster-wide to build the live topology graph streamed on
 # /ws/topology (informer caches: get/list/watch), plus Pods (watch) to
 # resolve Beyla's workload names to Services. It never mutates anything —
@@ -36,6 +36,11 @@ rules:
   - apiGroups: [""]
     resources: ["services", "namespaces"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    # The Clusters page shows a node count for the in-cluster cluster; a
+    # one-shot list every refresh interval, no watch.
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

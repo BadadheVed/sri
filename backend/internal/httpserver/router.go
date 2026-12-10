@@ -12,9 +12,68 @@ import (
 	"sre-platform/backend/internal/topology"
 )
 
+type routerOpts struct {
+	api http.Handler
+
+	topologyTickets TicketRedeemer
+	topologyOrigins []string
+
+	runtimeConfig      http.Handler
+	runtimeConfigToken string
+
+	approvalDecision slackapproval.DecisionFunc
+}
+
+// RouterOption adds an optional route group to NewRouter. Options exist so
+// the many positional call sites do not grow another parameter per feature.
+type RouterOption func(*routerOpts)
+
+// WithAPI mounts the product API (sessions, clusters, settings, ...) at /api.
+// The handler owns its own authentication: NewRouter adds none around it.
+func WithAPI(h http.Handler) RouterOption {
+	return func(o *routerOpts) { o.api = h }
+}
+
+// WithTopologyTickets lets /ws/topology authenticate with single-use tickets
+// (?ticket=, minted by POST /api/topology/ticket) and sets the browser
+// origins it accepts besides its own host. With it the route is registered
+// even when TOPOLOGY_WS_TOKEN is empty; the legacy ?token= still works when a
+// token is configured. tickets must not be a typed-nil pointer.
+func WithTopologyTickets(tickets TicketRedeemer, allowedOrigins []string) RouterOption {
+	return func(o *routerOpts) {
+		o.topologyTickets = tickets
+		o.topologyOrigins = allowedOrigins
+	}
+}
+
+// WithRuntimeConfig mounts h at GET /internal/runtime-config, guarded ONLY by
+// token (RUNTIME_CONFIG_TOKEN). That token is separate from the diagnosis
+// callback token on purpose: the response carries decrypted LLM credentials,
+// so holding one /internal token must not open the other route. An empty
+// token or nil handler leaves the route unregistered (404) rather than
+// accepting an empty bearer.
+func WithRuntimeConfig(h http.Handler, token string) RouterOption {
+	return func(o *routerOpts) {
+		o.runtimeConfig = h
+		o.runtimeConfigToken = token
+	}
+}
+
+// WithApprovalDecisionHandler has /slack/interactions call fn, in the
+// background, for every approve/deny decision it has recorded. The reconciler's
+// ResumeAfterDecision goes here, so that "Approve" in Slack runs the action.
+// Without it the route only records decisions.
+func WithApprovalDecisionHandler(fn slackapproval.DecisionFunc) RouterOption {
+	return func(o *routerOpts) { o.approvalDecision = fn }
+}
+
 // NewRouter builds backend/'s entire HTTP surface, grouped by prefix, so
 // main.go never defines a route directly. New route groups attach here.
-func NewRouter(slackClient *slackapproval.Client, s store.Store, diagnosisReceiver DiagnosisReceiver, diagnosisCallbackToken string, metricsHub *MetricsHub, mcpReadonlyToken string, topologyHub *topology.Hub, topologyWSToken string) http.Handler {
+func NewRouter(slackClient *slackapproval.Client, s store.Store, diagnosisReceiver DiagnosisReceiver, diagnosisCallbackToken string, metricsHub *MetricsHub, mcpReadonlyToken string, topologyHub *topology.Hub, topologyWSToken string, opts ...RouterOption) http.Handler {
+	var o routerOpts
+	for _, opt := range opts {
+		opt(&o)
+	}
 	r := chi.NewRouter()
 
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -22,17 +81,27 @@ func NewRouter(slackClient *slackapproval.Client, s store.Store, diagnosisReceiv
 	})
 
 	r.Route("/slack", func(r chi.Router) {
-		r.Post("/interactions", slackClient.InteractionHandler(s))
+		r.Post("/interactions", slackClient.InteractionHandler(s, o.approvalDecision))
 	})
 
 	// /internal is called by ai/ only, never by an external client — bearer
 	// token checked the same way mcp-execute-server checks its own, an
 	// independent layer rather than trusting network placement alone.
+	//
+	// Each route carries its own token rather than the group sharing one, so
+	// the diagnosis-callback token cannot read runtime-config (which holds
+	// decrypted credentials) and the runtime-config token cannot post a
+	// diagnosis.
 	r.Route("/internal", func(r chi.Router) {
-		r.Use(func(next http.Handler) http.Handler {
+		r.With(func(next http.Handler) http.Handler {
 			return mcpauth.RequireBearerToken(diagnosisCallbackToken, next)
-		})
-		r.Post("/incidents/{id}/diagnosis", diagnosisHandler(diagnosisReceiver))
+		}).Post("/incidents/{id}/diagnosis", diagnosisHandler(diagnosisReceiver))
+
+		if o.runtimeConfig != nil && o.runtimeConfigToken != "" {
+			r.With(func(next http.Handler) http.Handler {
+				return mcpauth.RequireBearerToken(o.runtimeConfigToken, next)
+			}).Method(http.MethodGet, "/runtime-config", o.runtimeConfig)
+		}
 	})
 
 	// /ws/metrics streams live per-route latency (p50/p95/p99) and
@@ -57,18 +126,26 @@ func NewRouter(slackClient *slackapproval.Client, s store.Store, diagnosisReceiv
 		// (constant-time compare, 401 before any upgrade) — deliberately
 		// not MCPReadonlyToken, because this token is handed to a browser
 		// and must be rotatable/revocable without touching MCP access.
-		// With no token configured the route is not registered at all (404);
-		// main logs that at startup.
+		// With no token and no ticket store the route is not registered at all
+		// (404); main logs that at startup.
 		//
-		// DEV-ONLY AUTH: browsers cannot set an Authorization header on a
-		// WebSocket handshake, so the token travels in the query string,
-		// where it can leak into access logs, proxies and browser history.
-		// Production should replace this with a short-lived, single-use
-		// ticket minted by an authenticated HTTP endpoint.
-		if topologyHub != nil && topologyWSToken != "" {
-			r.Method(http.MethodGet, "/topology", NewTopologyWSHandler(topologyHub, topologyWSToken))
+		// Browsers cannot set an Authorization header on a WebSocket
+		// handshake, so a long-lived token in the query string would leak into
+		// access logs, proxies and history. Browsers therefore use a
+		// short-lived, single-use ticket minted by an authenticated HTTP
+		// endpoint (see WithTopologyTickets); the token stays for scripts and
+		// is DEV-ONLY for browsers.
+		if topologyHub != nil && (topologyWSToken != "" || o.topologyTickets != nil) {
+			r.Method(http.MethodGet, "/topology", NewTopologyWSHandlerWithOptions(topologyHub, topologyWSToken, TopologyWSOptions{
+				Tickets:        o.topologyTickets,
+				AllowedOrigins: o.topologyOrigins,
+			}))
 		}
 	})
+
+	if o.api != nil {
+		r.Mount("/api", o.api)
+	}
 
 	return r
 }

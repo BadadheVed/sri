@@ -4,6 +4,7 @@ package settings
 import (
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -37,13 +38,51 @@ type Settings struct {
 	TopologyWSToken        string
 	NATSURL                string
 	DiagnosisCallbackToken string
-	MetricsPollInterval    time.Duration
-	BeylaEnabled           bool
-	BeylaPodSelector       string
-	BeylaNamespace         string
-	BeylaPort              int
-	SelfNamespace          string
+	// RuntimeConfigToken guards GET /internal/runtime-config, which hands ai/
+	// the stored LLM credentials. Optional: empty disables the route (404).
+	// Deliberately not DiagnosisCallbackToken, so that token cannot read it.
+	RuntimeConfigToken  string
+	MetricsPollInterval time.Duration
+	BeylaEnabled        bool
+	BeylaPodSelector    string
+	BeylaNamespace      string
+	BeylaPort           int
+	SelfNamespace       string
+	// AuthAllowSignup opens self-service sign-up (as a viewer) once the first
+	// admin exists. SetupToken gates that first admin: without it set, nobody
+	// can create one. AllowedOrigins are the browser origins (scheme://host)
+	// the CSRF check accepts. CookieSecure marks the session cookie Secure;
+	// it is on unless COOKIE_SECURE is exactly "false" (plain-HTTP dev).
+	AuthAllowSignup bool
+	SetupToken      string
+	AllowedOrigins  []string
+	CookieSecure    bool
+	// OAuth sign-in. A provider is on only when both its id and secret are
+	// set and OAuthRedirectBase (the web app's public base URL, e.g.
+	// http://localhost:3000) is a valid http(s) URL; the API decides that, so
+	// a half-configured provider is simply off. None is required.
+	OAuthGitHubClientID, OAuthGitHubClientSecret string
+	OAuthGoogleClientID, OAuthGoogleClientSecret string
+	OAuthRedirectBase                            string
+	// SettingsEncryptionKey (base64, 32 bytes) enables storing credentials
+	// entered in the UI. Optional: empty leaves credential storage off.
+	SettingsEncryptionKey string
+	// ClusterName names the row for the cluster the backend runs in.
+	ClusterName string
+	// TrustedProxyCIDRs lists the peer ranges whose X-Forwarded-For the rate
+	// limiter believes. Empty keeps the built-in default (loopback and private
+	// ranges); a non-empty list replaces it. Parsed by TrustedProxyNets.
+	TrustedProxyCIDRs []string
+	// LLMKeyInEnv and LangfuseSecretInEnv say whether LLM_API_KEY and
+	// LANGFUSE_SECRET_KEY are present in this process's environment (the chart
+	// shares one Secret with ai/). Only presence is kept, never the values:
+	// the settings page uses it to report a credential's source as "env".
+	LLMKeyInEnv, LangfuseSecretInEnv bool
 }
+
+// minSetupTokenLen is the shortest SETUP_TOKEN accepted: the token is the only
+// thing between an internet visitor and the first admin account.
+const minSetupTokenLen = 16
 
 // Load reads Settings from the process environment and fails fast — the
 // caller is guaranteed either a fully-populated Settings or a process that
@@ -68,6 +107,7 @@ func Load() Settings {
 		TopologyWSToken:        getenv("TOPOLOGY_WS_TOKEN", ""),
 		NATSURL:                getenv("NATS_URL", ""),
 		DiagnosisCallbackToken: getenv("DIAGNOSIS_CALLBACK_TOKEN", ""),
+		RuntimeConfigToken:     getenv("RUNTIME_CONFIG_TOKEN", ""),
 		MetricsPollInterval:    seconds(getenv("METRICS_POLL_INTERVAL_SECONDS", "15")),
 		BeylaEnabled:           getenv("BEYLA_ENABLED", "false") == "true",
 		BeylaPodSelector:       getenv("BEYLA_POD_SELECTOR", ""),
@@ -79,7 +119,23 @@ func Load() Settings {
 		// that could drift from it. Empty (e.g. running outside the chart)
 		// means "no self-namespace to exclude," which is a safe default:
 		// the watcher simply doesn't filter anything.
-		SelfNamespace: getenv("POD_NAMESPACE", ""),
+		SelfNamespace:   getenv("POD_NAMESPACE", ""),
+		AuthAllowSignup: getenv("AUTH_ALLOW_SIGNUP", "false") == "true",
+		SetupToken:      getenvTrim("SETUP_TOKEN"),
+		AllowedOrigins:  splitList(getenv("ALLOWED_ORIGINS", "")),
+		CookieSecure:    getenv("COOKIE_SECURE", "true") != "false",
+
+		OAuthGitHubClientID:     getenvTrim("OAUTH_GITHUB_CLIENT_ID"),
+		OAuthGitHubClientSecret: getenvTrim("OAUTH_GITHUB_CLIENT_SECRET"),
+		OAuthGoogleClientID:     getenvTrim("OAUTH_GOOGLE_CLIENT_ID"),
+		OAuthGoogleClientSecret: getenvTrim("OAUTH_GOOGLE_CLIENT_SECRET"),
+		OAuthRedirectBase:       getenvTrim("OAUTH_REDIRECT_BASE"),
+
+		SettingsEncryptionKey: getenvTrim("SETTINGS_ENCRYPTION_KEY"),
+		ClusterName:           firstNonEmpty(getenvTrim("CLUSTER_NAME"), "in-cluster"),
+		TrustedProxyCIDRs:     splitList(getenv("TRUSTED_PROXY_CIDRS", "")),
+		LLMKeyInEnv:           getenvTrim("LLM_API_KEY") != "",
+		LangfuseSecretInEnv:   getenvTrim("LANGFUSE_SECRET_KEY") != "",
 	}
 	if err := s.Validate(); err != nil {
 		slog.Error("invalid settings", "error", err)
@@ -128,7 +184,36 @@ func (s Settings) Validate() error {
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required environment variables: %s", strings.Join(missing, ", "))
 	}
+	if s.SetupToken != "" && len(s.SetupToken) < minSetupTokenLen {
+		return fmt.Errorf("SETUP_TOKEN must be at least %d characters (or unset it to have the backend generate one)", minSetupTokenLen)
+	}
+	if _, err := s.TrustedProxyNets(); err != nil {
+		return err
+	}
 	return nil
+}
+
+// TrustedProxyNets parses TrustedProxyCIDRs. An empty list yields nil, which
+// auth.ClientIPTrusting reads as "use the loopback/private default".
+func (s Settings) TrustedProxyNets() ([]*net.IPNet, error) {
+	var nets []*net.IPNet
+	for _, c := range s.TrustedProxyCIDRs {
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			return nil, fmt.Errorf("TRUSTED_PROXY_CIDRS: %q is not a CIDR such as 10.0.0.0/8", c)
+		}
+		nets = append(nets, n)
+	}
+	return nets, nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func getenv(key, fallback string) string {
@@ -136,6 +221,22 @@ func getenv(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// getenvTrim is getenv with surrounding whitespace removed and no fallback:
+// a pasted client secret with a trailing newline would otherwise never match.
+func getenvTrim(key string) string { return strings.TrimSpace(os.Getenv(key)) }
+
+// splitList splits a comma-separated value, trimming each entry and dropping
+// empty ones, so "a, ,b," yields [a b].
+func splitList(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 func seconds(s string) time.Duration {

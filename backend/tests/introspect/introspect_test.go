@@ -21,7 +21,7 @@ func TestGetPodLogs_ReturnsWithoutErrorForExistingPod(t *testing.T) {
 	// this only proves the call plumbs through end to end without an
 	// unexpected error. Real log content is only ever exercised against a
 	// live cluster (see this plan's Verification section).
-	if _, err := introspect.GetPodLogs(context.Background(), clientset, "default", "web-1", 100); err != nil {
+	if _, err := introspect.GetPodLogs(context.Background(), clientset, "default", "web-1", 100, false); err != nil {
 		t.Fatalf("GetPodLogs: %v", err)
 	}
 }

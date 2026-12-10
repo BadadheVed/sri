@@ -36,11 +36,16 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.mcpReadonly.port }}
+          # The only secret this binary uses is the bearer token it checks
+          # (cmd/mcp-readonly-server). settings.Load() also refuses to start
+          # unless the backend-only variables below are non-empty, so they get
+          # an inert literal here rather than the real credentials.
+          env:
+            {{- include "sage.secretEnv" (dict "ctx" . "key" "MCP_READONLY_TOKEN") | nindent 12 }}
+            {{- include "sage.unusedEnv" (list "DATABASE_URL" "SLACK_BOT_TOKEN" "SLACK_SIGNING_SECRET" "MCP_EXECUTE_TOKEN" "DIAGNOSIS_CALLBACK_TOKEN") | trim | nindent 12 }}
           envFrom:
             - configMapRef:
                 name: {{ include "sage.fullname" . }}-config
-            - secretRef:
-                name: {{ include "sage.secretName" . }}
           livenessProbe:
             httpGet:
               path: /healthz

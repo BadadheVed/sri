@@ -67,7 +67,7 @@ func (c *Client) connect(ctx context.Context) (*mcp.ClientSession, error) {
 
 // callTool executes a tool call, transparently reconnecting once and
 // retrying if the session was lost (see connect's comment on
-// DisableStandaloneSSE) — shared by all four remediation methods.
+// DisableStandaloneSSE) — shared by every remediation method.
 func (c *Client) callTool(ctx context.Context, name string, args map[string]any) (*mcp.CallToolResult, error) {
 	params := &mcp.CallToolParams{Name: name, Arguments: args}
 
@@ -123,6 +123,28 @@ func (c *Client) PatchResources(ctx context.Context, namespace, podName, memoryL
 
 func (c *Client) RollbackDeployment(ctx context.Context, namespace, podName string) (string, error) {
 	result, err := c.callTool(ctx, "rollback_deployment", map[string]any{"namespace": namespace, "name": podName})
+	if err != nil {
+		return "", err
+	}
+	return deploymentNameFromResult(result)
+}
+
+func (c *Client) RolloutRestart(ctx context.Context, namespace, podName string) (string, error) {
+	result, err := c.callTool(ctx, "rollout_restart", map[string]any{"namespace": namespace, "name": podName})
+	if err != nil {
+		return "", err
+	}
+	return deploymentNameFromResult(result)
+}
+
+// LoosenProbes sends only the fields present in changes, so an absent field is
+// never mistaken for a zero.
+func (c *Client) LoosenProbes(ctx context.Context, namespace, podName, probe string, changes map[string]int32) (string, error) {
+	args := map[string]any{"namespace": namespace, "name": podName, "probe": probe}
+	for key, v := range changes {
+		args[key] = v
+	}
+	result, err := c.callTool(ctx, "loosen_probes", args)
 	if err != nil {
 		return "", err
 	}

@@ -1,49 +1,207 @@
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
+@import "tailwindcss";
+
+/*
+ * SAGE design tokens. Dark is the default; light is a full theme chosen with
+ * data-theme="light" on <html> (set before paint by the script in layout.tsx).
+ * Components only use the token utilities below, never raw colours, so one
+ * switch restyles everything.
+ */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #101c1e;
+  --surface: #172628;
+  --surface-2: #1d3033;
+  --line: #2a3f40;
+  /* Borders of inputs and switches. --line is for decoration and sits near
+     1.5:1; form controls need 3:1 against the surface they are drawn on. */
+  --line-strong: #6a7e7b;
+  --text: #e4eeea;
+  --muted: #8fa6a0;
+  --accent: #7fb59a;
+  --accent-ink: #0e1a17;
+  --good: #6cc49a;
+  --warn: #d9a441;
+  --bad: #e5675a;
+  --info: #6fa3c7;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f7f5;
+  --surface: #ffffff;
+  --surface-2: #ecf1ee;
+  --line: #d5e0da;
+  --line-strong: #788880;
+  --text: #15221e;
+  --muted: #55695f;
+  --accent: #2f6f57;
+  --accent-ink: #ffffff;
+  --good: #2f7a57;
+  --warn: #926410;
+  --bad: #b8402f;
+  --info: #2f6e96;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-text: var(--text);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-accent-ink: var(--accent-ink);
+  --color-good: var(--good);
+  --color-warn: var(--warn);
+  --color-bad: var(--bad);
+  --color-info: var(--info);
+}
+
+/* static: always emitted as real variables, so inline styles and the
+   topology page can read var(--font-mono) and var(--radius-panel) too. The
+   --font-* sources are the next/font variables set on <html> in layout.tsx. */
+@theme static inline {
+  --font-display: var(--font-bricolage), ui-sans-serif, system-ui, sans-serif;
+  --font-sans: var(--font-public-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+
+@theme static {
+  /* Captions, chips and code in tables: 13px at the default size, in rem so
+     it follows a larger browser font size. */
+  --text-meta: 0.8125rem;
+  --radius-chip: 4px;
+  --radius-ctl: 6px;
+  --radius-panel: 10px;
+}
+
+@layer base {
+  body {
+    @apply bg-bg font-sans text-text antialiased;
+    font-size: 1rem;
+    line-height: 1.55;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    @apply font-display font-semibold text-text;
+    letter-spacing: -0.01em;
+    line-height: 1.2;
+    text-wrap: balance;
+  }
+
+  h1 {
+    @apply text-3xl;
+  }
+
+  h2 {
+    @apply text-2xl;
+  }
+
+  h3 {
+    @apply text-xl;
+  }
+
+  h4 {
+    @apply text-base;
+  }
+
+  /* Keep body copy under 80 characters per line. */
+  p {
+    max-width: 68ch;
+    text-wrap: pretty;
+  }
+
+  code,
+  kbd,
+  pre,
+  samp {
+    @apply font-mono;
+  }
+
+  ::selection {
+    background: color-mix(in oklab, var(--accent) 35%, transparent);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 }
 
-html {
-  height: 100%;
+/*
+ * Forced colours (Windows high contrast) replace every colour with a system
+ * one, which would erase the fill that shows a checkbox or a switch as on.
+ * These controls opt out of the replacement for the parts that carry state and
+ * use system colours there, so "on" stays visible.
+ */
+@media (forced-colors: active) {
+  input[type="checkbox"] {
+    forced-color-adjust: none;
+    border-color: ButtonText;
+    background-color: Canvas;
+  }
+  input[type="checkbox"]:checked {
+    border-color: Highlight;
+    background-color: Highlight;
+  }
+  input[type="checkbox"]:checked ~ svg {
+    color: HighlightText;
+  }
+  input[type="checkbox"][role="switch"]::before {
+    background-color: CanvasText;
+  }
+  input[type="checkbox"][role="switch"]:checked::before {
+    background-color: HighlightText;
+  }
 }
 
-html,
-body {
-  max-width: 100vw;
-  overflow-x: hidden;
+/* Motion happens only in answer to a person's action (a dialog opening). */
+@keyframes sage-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
-body {
-  min-height: 100%;
-  display: flex;
-  flex-direction: column;
-  color: var(--foreground);
-  background: var(--background);
-  font-family: Arial, Helvetica, sans-serif;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+@keyframes sage-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
 }
 
-* {
-  box-sizing: border-box;
-  padding: 0;
-  margin: 0;
+dialog[open] {
+  animation: sage-dialog-in 160ms ease-out;
 }
 
-a {
-  color: inherit;
-  text-decoration: none;
+dialog[open]::backdrop {
+  animation: sage-fade-in 160ms ease-out;
 }
 
-@media (prefers-color-scheme: dark) {
-  html {
-    color-scheme: dark;
+/* A modal dialog should not leave the page behind it scrolling. */
+body:has(dialog[open]) {
+  overflow: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after,
+  ::backdrop {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

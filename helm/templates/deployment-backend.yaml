@@ -58,11 +58,39 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            # Only the keys the backend reads (settings.Load and wiring); the
+            # Secret is not loaded wholesale. Optional ones are listed when the
+            # chart emits them or when secrets.existingSecret may hold them.
+            {{- range $k := list "DATABASE_URL" "SLACK_BOT_TOKEN" "SLACK_SIGNING_SECRET" "MCP_EXECUTE_TOKEN" "MCP_READONLY_TOKEN" "DIAGNOSIS_CALLBACK_TOKEN" }}
+            {{- include "sage.secretEnv" (dict "ctx" $ "key" $k) | nindent 12 }}
+            {{- end }}
+            # Presence only: the Settings page reports whether the LLM key is
+            # already provided by the environment.
+            {{- include "sage.secretEnv" (dict "ctx" . "key" "LLM_API_KEY" "optional" true) | nindent 12 }}
+            {{- if .Values.langfuse.enabled }}
+            {{- include "sage.secretEnv" (dict "ctx" . "key" "LANGFUSE_SECRET_KEY" "optional" true) | nindent 12 }}
+            {{- end }}
+            {{- if or .Values.secrets.existingSecret .Values.topologyWsToken }}
+            {{- include "sage.secretEnv" (dict "ctx" . "key" "TOPOLOGY_WS_TOKEN" "optional" true) | nindent 12 }}
+            {{- end }}
+            {{- if or .Values.secrets.existingSecret .Values.settingsEncryptionKey }}
+            {{- include "sage.secretEnv" (dict "ctx" . "key" "SETTINGS_ENCRYPTION_KEY" "optional" true) | nindent 12 }}
+            {{- end }}
+            {{- if or .Values.secrets.existingSecret .Values.auth.setupToken }}
+            {{- include "sage.secretEnv" (dict "ctx" . "key" "SETUP_TOKEN" "optional" true) | nindent 12 }}
+            {{- end }}
+            {{- if or .Values.secrets.existingSecret .Values.runtimeConfigToken }}
+            {{- include "sage.secretEnv" (dict "ctx" . "key" "RUNTIME_CONFIG_TOKEN" "optional" true) | nindent 12 }}
+            {{- end }}
+            {{- if or .Values.secrets.existingSecret .Values.oauth.github.clientSecret }}
+            {{- include "sage.secretEnv" (dict "ctx" . "key" "OAUTH_GITHUB_CLIENT_SECRET" "optional" true) | nindent 12 }}
+            {{- end }}
+            {{- if or .Values.secrets.existingSecret .Values.oauth.google.clientSecret }}
+            {{- include "sage.secretEnv" (dict "ctx" . "key" "OAUTH_GOOGLE_CLIENT_SECRET" "optional" true) | nindent 12 }}
+            {{- end }}
           envFrom:
             - configMapRef:
                 name: {{ include "sage.fullname" . }}-config
-            - secretRef:
-                name: {{ include "sage.secretName" . }}
           livenessProbe:
             httpGet:
               path: /healthz

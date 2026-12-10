@@ -80,6 +80,8 @@ func (s *PostgresStore) MarkVerified(ctx context.Context, actionID, outcome stri
 	return err
 }
 
+// WriteAudit records an event for incidentID; "" stores NULL, for events about
+// something SAGE could not tie to an incident (e.g. approval_context_lost).
 func (s *PostgresStore) WriteAudit(ctx context.Context, incidentID, eventType string, detail map[string]any) error {
 	raw, err := json.Marshal(detail)
 	if err != nil {
@@ -87,7 +89,7 @@ func (s *PostgresStore) WriteAudit(ctx context.Context, incidentID, eventType st
 	}
 	_, err = s.pool.Exec(ctx,
 		`INSERT INTO audit_log (incident_id, event_type, detail) VALUES ($1,$2,$3)`,
-		incidentID, eventType, raw,
+		nullIfEmpty(incidentID), eventType, raw,
 	)
 	return err
 }

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/gorilla/websocket"
 
 	"sre-platform/backend/internal/analyze"
@@ -54,6 +55,40 @@ func TestNewRouter_HealthzReturnsOK(t *testing.T) {
 
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", rec.Code)
+	}
+}
+
+// WithAPI mounts the product API at /api. Without it nothing is mounted, so
+// existing callers (and deployments that do not build the API) are unchanged.
+func TestNewRouter_WithAPIMountsUnderApiPrefix(t *testing.T) {
+	slackClient := slackapproval.NewClient("xoxb-test", "#sre-approvals", "signing-secret", http.DefaultClient)
+	// A chi router mounted at /api sees paths relative to the mount, which
+	// is how api.Server registers its routes.
+	api := chi.NewRouter()
+	api.Get("/auth/providers", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusTeapot) })
+	router := httpserver.NewRouter(slackClient, store.NewMemoryStore(), &fakeDiagnosisReceiver{}, testDiagnosisToken, httpserver.NewMetricsHub(), testMCPReadonlyToken, nil, "", httpserver.WithAPI(api))
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auth/providers", nil))
+	if rec.Code != http.StatusTeapot {
+		t.Fatalf("GET /api/auth/providers = %d, want the mounted handler's 418", rec.Code)
+	}
+
+	// The other route groups keep working beside it.
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/healthz = %d with WithAPI", rec.Code)
+	}
+}
+
+func TestNewRouter_WithoutAPIOptionMountsNothingAtApi(t *testing.T) {
+	slackClient := slackapproval.NewClient("xoxb-test", "#sre-approvals", "signing-secret", http.DefaultClient)
+	router := newTestRouter(slackClient, store.NewMemoryStore(), &fakeDiagnosisReceiver{})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auth/providers", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("/api without WithAPI = %d, want 404", rec.Code)
 	}
 }
 

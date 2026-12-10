@@ -113,3 +113,30 @@ export function memoLayout(nodes: TopologyNode[]): Record<string, Position> {
   lastLayout = layoutIfNeeded(lastLayout, nodes)
   return lastLayout.positions
 }
+
+/** "4.2 req/s" under 10, whole numbers above; nothing when the edge is idle. */
+export function edgeLabel(e: TopologyEdge): string | undefined {
+  const rps = e.requests_per_second
+  if (!(rps > 0)) return undefined
+  return `${rps < 10 ? rps.toFixed(1) : Math.round(rps)} req/s`
+}
+
+export interface EdgeStyle {
+  stroke: string
+  strokeWidth: number
+  strokeDasharray?: string
+}
+
+/**
+ * Dashed (and the bad token) means errors were seen; that is the only dashed
+ * style, so edges are not animated. Healthy edges are weighted by throughput:
+ * busy ones take the accent, quiet ones stay muted. Values are CSS variables so
+ * one object serves both themes.
+ */
+export function edgeStyle(e: TopologyEdge): EdgeStyle {
+  if (e.errors_per_second > 0) {
+    return { stroke: 'var(--bad)', strokeWidth: 2, strokeDasharray: '6 4' }
+  }
+  if (e.requests_per_second >= 1) return { stroke: 'var(--accent)', strokeWidth: 2 }
+  return { stroke: 'var(--muted)', strokeWidth: 1.5 }
+}

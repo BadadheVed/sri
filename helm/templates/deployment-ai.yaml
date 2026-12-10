@@ -21,6 +21,9 @@ spec:
         {{- include "sage.ai.selectorLabels" . | nindent 8 }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if not .Values.secrets.existingSecret }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
         {{- with .Values.ai.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -40,8 +43,42 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "sage.fullname" . }}-config
-            - secretRef:
-                name: {{ include "sage.secretName" . }}
+          # Only the secrets ai/ reads (ai/ai/settings.py). The Secret is shared
+          # with the backend and holds far more (the database URL, the credential
+          # encryption key, the first-admin setup token, OAuth client secrets,
+          # Slack and MCP execute credentials); ai/ processes untrusted incident
+          # text, so it must not receive them through a blanket envFrom.
+          env:
+            - name: DIAGNOSIS_CALLBACK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sage.secretName" . }}
+                  key: DIAGNOSIS_CALLBACK_TOKEN
+            - name: MCP_READONLY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sage.secretName" . }}
+                  key: MCP_READONLY_TOKEN
+            - name: LLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sage.secretName" . }}
+                  key: LLM_API_KEY
+            # Optional: absent means ai/ keeps using its environment.
+            - name: RUNTIME_CONFIG_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sage.secretName" . }}
+                  key: RUNTIME_CONFIG_TOKEN
+                  optional: true
+            {{- if .Values.langfuse.enabled }}
+            - name: LANGFUSE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sage.secretName" . }}
+                  key: LANGFUSE_SECRET_KEY
+                  optional: true
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

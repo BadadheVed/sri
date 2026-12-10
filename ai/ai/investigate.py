@@ -1,22 +1,37 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.tools import BaseTool
+from langgraph.errors import GraphRecursionError
 from langgraph.prebuilt import create_react_agent
 
 from ai.models import Diagnosis, PendingIncident
-from ai.prompts import PromptClient, get_investigation_messages
+from ai.prompts import PromptClient, allowed_actions, get_investigation_messages
+from ai.toolguard import guard_tools
+from ai.usage import UsageMeter, sum_usage
 
-_VALID_ACTIONS = ("restart_pod", "scale_deployment", "patch_resources", "rollback_deployment", "none")
-_NO_PARAM_ACTIONS = ("restart_pod", "rollback_deployment", "none")
+logger = logging.getLogger(__name__)
+
+# LangGraph steps one investigation may take: about 5 tool rounds (the model
+# asks for tools, the tools run: two steps each). Measured on the installed
+# LangGraph, 11 lets the model do 4 tool rounds and then answer; a fifth round
+# runs but leaves no step for the answer. LangGraph's own default is 10007,
+# which is no limit in practice: every step re-sends the whole history.
+RECURSION_LIMIT = 11
+
+# Actions that take no action_params ("none" always does). The list of actions
+# itself is ai.prompts.KNOWN_ACTIONS, narrowed per message to the enabled ones.
+_NO_PARAM_ACTIONS = ("restart_pod", "rollback_deployment", "rollout_restart", "none")
 
 
 async def investigate(
     incident: PendingIncident, model: BaseChatModel, tools: list[BaseTool], prompt_client: PromptClient | None,
+    enabled_actions: tuple[str, ...] | None = None, meter: UsageMeter | None = None,
 ) -> Diagnosis:
     """LLM-driven fallback for incidents no rule-based analyzer matched.
     Uses LangGraph's prebuilt ReAct agent loop rather than a hand-built
@@ -24,12 +39,78 @@ async def investigate(
     done," which is exactly what create_react_agent already implements.
     The system/user messages come from Langfuse Prompt Management (or a
     local fallback when Langfuse is disabled/unreachable) — see
-    ai/ai/prompts.py."""
-    agent = create_react_agent(model, tools)
-    messages = get_investigation_messages(prompt_client, incident, [t.name for t in tools])
-    result = await agent.ainvoke({"messages": messages})
-    final_message = result["messages"][-1].content
-    return _parse_diagnosis(final_message)
+    ai/ai/prompts.py. enabled_actions (None: every known action) is what the
+    operator has switched on: the prompt offers only those, and an answer
+    outside them is rejected the same way an unknown one is.
+
+    The run is bounded: tool output reaches the model wrapped as untrusted
+    data (ai.toolguard), and the loop stops after RECURSION_LIMIT steps with a
+    safe "none" diagnosis rather than raising (an exception here would make the
+    consumer crash and redeliver the same incident forever). Token usage, as
+    the provider reports it, is logged on one line and added to meter."""
+    agent = create_react_agent(model, guard_tools(tools))
+    messages = get_investigation_messages(prompt_client, incident, [t.name for t in tools], enabled_actions)
+    # Streamed (not ainvoke) so the state reached so far survives an aborted
+    # run: the runaway investigation is the one whose spend matters most.
+    state: dict[str, Any] | None = None
+    try:
+        async for state in agent.astream(
+            {"messages": messages}, config={"recursion_limit": RECURSION_LIMIT}, stream_mode="values",
+        ):
+            pass
+    except GraphRecursionError:
+        logger.warning(
+            "investigation of incident %s did not finish within %d steps; recommending no action",
+            incident.incident_id, RECURSION_LIMIT,
+        )
+        return Diagnosis(
+            failure_mode=incident.signals[0].type if incident.signals else "Unknown",
+            recommended_action="none", confidence=0.0,
+        )
+    finally:
+        _record_usage(incident, state, meter)
+    return _parse_diagnosis(state["messages"][-1].content, enabled_actions)
+
+
+def _record_usage(incident: PendingIncident, state: dict[str, Any] | None, meter: UsageMeter | None) -> None:
+    """Logs ONE diagnosis_usage line and adds the tokens to meter. Tokens are
+    summed from the AI messages' usage_metadata (a message without any counts
+    as 0, so a provider that reports nothing never breaks a diagnosis); tool
+    calls are the tool results that came back."""
+    input_tokens, output_tokens, tool_calls = sum_usage((state or {}).get("messages", []))
+    logger.info(
+        "diagnosis_usage incident=%s input_tokens=%d output_tokens=%d tool_calls=%d",
+        incident.incident_id, input_tokens, output_tokens, tool_calls,
+    )
+    if meter is not None:
+        meter.record(input_tokens + output_tokens)
+
+
+# The loosen_probes bounds, mirrored from backend/internal/execute (which
+# enforces them again): probe name and the allowed range of each timing field.
+_PROBES = ("liveness", "readiness", "startup")
+_PROBE_FIELD_RANGES = {
+    "timeout_seconds": (1, 30),
+    "failure_threshold": (1, 10),
+    "initial_delay_seconds": (0, 300),
+    "period_seconds": (1, 60),
+}
+
+
+def _validate_loosen_probes(params: dict[str, Any]) -> dict[str, Any] | None:
+    probe = params.get("probe")
+    if not isinstance(probe, str) or probe not in _PROBES:
+        return None
+    validated: dict[str, Any] = {"probe": probe}
+    for field, (low, high) in _PROBE_FIELD_RANGES.items():
+        value = params.get(field)
+        if value is None:
+            continue  # not given
+        # bool is an int in Python, and 5.0 is not a whole-number wire value.
+        if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
+            return None
+        validated[field] = value
+    return validated if len(validated) > 1 else None  # at least one timing field
 
 
 def _validate_action_params(action: str, params: Any) -> dict[str, Any] | None:
@@ -76,10 +157,12 @@ def _validate_action_params(action: str, params: Any) -> dict[str, Any] | None:
         if cpu_limit:
             validated["cpu_limit"] = cpu_limit
         return validated
-    return None  # unreachable given _VALID_ACTIONS, kept as defense-in-depth
+    if action == "loosen_probes":
+        return _validate_loosen_probes(params)
+    return None  # unreachable for a known action, kept as defense-in-depth
 
 
-def _parse_diagnosis(text: str) -> Diagnosis:
+def _parse_diagnosis(text: str, enabled_actions: tuple[str, ...] | None = None) -> Diagnosis:
     """Extracts the trailing JSON object the system prompt requires. Falls
     back to a safe "none" diagnosis with confidence 0 if the model didn't
     produce parseable JSON — a formatting slip must never be treated as
@@ -91,7 +174,8 @@ def _parse_diagnosis(text: str) -> Diagnosis:
     back safely too, not raise past this function.
 
     Validation happens in two layers: first the recommended_action is
-    clamped to the whitelist in _VALID_ACTIONS, then _validate_action_params
+    clamped to "none" plus the enabled actions (every known action when
+    enabled_actions is None), then _validate_action_params
     checks the shape of action_params for whichever action survived that
     clamp. Either layer failing clamps the WHOLE diagnosis to ("none", {})
     — a valid action name with garbage params must never reach the Go
@@ -102,7 +186,7 @@ def _parse_diagnosis(text: str) -> Diagnosis:
             return Diagnosis(failure_mode="unrecognized", recommended_action="none", confidence=0.0)
         data = json.loads(match.group(0))
         action = data.get("recommended_action")
-        if action not in _VALID_ACTIONS:
+        if action not in (*allowed_actions(enabled_actions), "none"):
             action = "none"
         params = _validate_action_params(action, data.get("action_params", {}))
         if params is None:

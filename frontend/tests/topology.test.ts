@@ -2,6 +2,8 @@ import {
   layout,
   reconcileSnapshot,
   layoutIfNeeded,
+  edgeLabel,
+  edgeStyle,
   COL_WIDTH,
   ROW_HEIGHT,
   type TopologyNode,
@@ -76,5 +78,35 @@ describe('reconcileSnapshot', () => {
   it('handles null prev', () => {
     const next = snap([n('a', 'x')])
     expect(reconcileSnapshot(null, next)).toBe(next)
+  })
+})
+
+describe('edgeLabel', () => {
+  const e = (rps: number, errs = 0) => ({ source: 'a', target: 'b', requests_per_second: rps, errors_per_second: errs })
+  it('is empty for idle edges', () => {
+    expect(edgeLabel(e(0))).toBeUndefined()
+    expect(edgeLabel(e(0, 3))).toBeUndefined()
+  })
+  it('keeps a decimal under 10 and rounds above', () => {
+    expect(edgeLabel(e(4.24))).toBe('4.2 req/s')
+    expect(edgeLabel(e(9.96))).toBe('10.0 req/s')
+    expect(edgeLabel(e(10.4))).toBe('10 req/s')
+    expect(edgeLabel(e(123.6))).toBe('124 req/s')
+  })
+  it('does not append error text: dashing carries that', () => {
+    expect(edgeLabel(e(2, 1))).toBe('2.0 req/s')
+  })
+})
+
+describe('edgeStyle', () => {
+  const e = (rps: number, errs = 0) => ({ source: 'a', target: 'b', requests_per_second: rps, errors_per_second: errs })
+  it('errors are dashed in the bad token whatever the throughput', () => {
+    expect(edgeStyle(e(0, 0.1))).toEqual({ stroke: 'var(--bad)', strokeWidth: 2, strokeDasharray: '6 4' })
+    expect(edgeStyle(e(500, 1)).strokeDasharray).toBe('6 4')
+  })
+  it('busy healthy edges take the accent, quiet ones stay muted, neither dashed', () => {
+    expect(edgeStyle(e(1))).toEqual({ stroke: 'var(--accent)', strokeWidth: 2 })
+    expect(edgeStyle(e(0.99))).toEqual({ stroke: 'var(--muted)', strokeWidth: 1.5 })
+    expect(edgeStyle(e(0)).strokeDasharray).toBeUndefined()
   })
 })

@@ -62,7 +62,7 @@ func isReady(p corev1.Pod) bool {
 // CheckDeploymentRolledOut polls the named Deployment until its rollout has
 // finished (UpdatedReplicas and ReadyReplicas both equal the desired
 // replica count, and the controller has observed the latest spec
-// generation) or timeout elapses. Used by the three Deployment-targeting
+// generation) or timeout elapses. Used by the four Deployment-targeting
 // actions; CheckPodHealthy remains restart_pod's own check since it
 // verifies a specific replacement pod by label, not a whole rollout.
 //

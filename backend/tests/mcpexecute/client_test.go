@@ -6,13 +6,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -68,6 +68,31 @@ type rollbackDeploymentOutput struct {
 	DeploymentName string `json:"deployment_name"`
 }
 
+type rolloutRestartInput struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+}
+
+type rolloutRestartOutput struct {
+	Status         string `json:"status"`
+	DeploymentName string `json:"deployment_name"`
+}
+
+type loosenProbesInput struct {
+	Namespace           string `json:"namespace"`
+	Name                string `json:"name"`
+	Probe               string `json:"probe"`
+	TimeoutSeconds      *int32 `json:"timeout_seconds,omitempty"`
+	FailureThreshold    *int32 `json:"failure_threshold,omitempty"`
+	InitialDelaySeconds *int32 `json:"initial_delay_seconds,omitempty"`
+	PeriodSeconds       *int32 `json:"period_seconds,omitempty"`
+}
+
+type loosenProbesOutput struct {
+	Status         string `json:"status"`
+	DeploymentName string `json:"deployment_name"`
+}
+
 // startTestServer spins up a real MCP server, over real HTTP, backed by a
 // fake Kubernetes clientset — so the test below exercises the actual MCP
 // wire protocol and bearer-token check, not a mock of them.
@@ -79,7 +104,7 @@ func startTestServer(t *testing.T, token string, clientset *fake.Clientset) *htt
 		if err := executor.RestartPod(ctx, input.Namespace, input.Name); err != nil {
 			return nil, restartPodOutput{}, err
 		}
-		return nil, restartPodOutput{Status: "deleted"}, nil
+		return nil, restartPodOutput{Status: "evicted"}, nil
 	}
 
 	scaleDeployment := func(ctx context.Context, req *mcp.CallToolRequest, input scaleDeploymentInput) (*mcp.CallToolResult, scaleDeploymentOutput, error) {
@@ -106,11 +131,38 @@ func startTestServer(t *testing.T, token string, clientset *fake.Clientset) *htt
 		return nil, rollbackDeploymentOutput{Status: "rolled_back", DeploymentName: deploymentName}, nil
 	}
 
+	rolloutRestart := func(ctx context.Context, req *mcp.CallToolRequest, input rolloutRestartInput) (*mcp.CallToolResult, rolloutRestartOutput, error) {
+		deploymentName, err := executor.RolloutRestart(ctx, input.Namespace, input.Name)
+		if err != nil {
+			return nil, rolloutRestartOutput{}, err
+		}
+		return nil, rolloutRestartOutput{Status: "restarted", DeploymentName: deploymentName}, nil
+	}
+
+	loosenProbes := func(ctx context.Context, req *mcp.CallToolRequest, input loosenProbesInput) (*mcp.CallToolResult, loosenProbesOutput, error) {
+		changes := map[string]int32{}
+		for key, v := range map[string]*int32{
+			"timeout_seconds": input.TimeoutSeconds, "failure_threshold": input.FailureThreshold,
+			"initial_delay_seconds": input.InitialDelaySeconds, "period_seconds": input.PeriodSeconds,
+		} {
+			if v != nil {
+				changes[key] = *v
+			}
+		}
+		deploymentName, err := executor.LoosenProbes(ctx, input.Namespace, input.Name, input.Probe, changes)
+		if err != nil {
+			return nil, loosenProbesOutput{}, err
+		}
+		return nil, loosenProbesOutput{Status: "loosened", DeploymentName: deploymentName}, nil
+	}
+
 	server := mcp.NewServer(&mcp.Implementation{Name: "sre-execute-test", Version: "v1.0.0"}, nil)
 	mcp.AddTool(server, &mcp.Tool{Name: "restart_pod", Description: "test tool"}, restartPod)
 	mcp.AddTool(server, &mcp.Tool{Name: "scale_deployment", Description: "test tool"}, scaleDeployment)
 	mcp.AddTool(server, &mcp.Tool{Name: "patch_resources", Description: "test tool"}, patchResources)
 	mcp.AddTool(server, &mcp.Tool{Name: "rollback_deployment", Description: "test tool"}, rollbackDeployment)
+	mcp.AddTool(server, &mcp.Tool{Name: "rollout_restart", Description: "test tool"}, rolloutRestart)
+	mcp.AddTool(server, &mcp.Tool{Name: "loosen_probes", Description: "test tool"}, loosenProbes)
 
 	handler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server { return server }, nil)
 	ts := httptest.NewServer(mcpauth.RequireBearerToken(token, handler))
@@ -192,7 +244,11 @@ func newScaleAwareClientset(objects ...runtime.Object) *fake.Clientset {
 
 func TestClient_RestartPod_CallsToolOverMCP(t *testing.T) {
 	ctx := context.Background()
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: "default"}}
+	isController := true
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "web-1", Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "web-abc123", Controller: &isController}},
+	}}
 	clientset := fake.NewSimpleClientset(pod)
 
 	ts := startTestServer(t, "test-token", clientset)
@@ -206,9 +262,17 @@ func TestClient_RestartPod_CallsToolOverMCP(t *testing.T) {
 		t.Fatalf("RestartPod: %v", err)
 	}
 
-	_, err = clientset.CoreV1().Pods("default").Get(ctx, "web-1", metav1.GetOptions{})
-	if !apierrors.IsNotFound(err) {
-		t.Errorf("expected pod to be deleted via the MCP call, got err=%v", err)
+	var evicted bool
+	for _, a := range clientset.Actions() {
+		if a.GetVerb() == "create" && a.GetResource().Resource == "pods" && a.GetSubresource() == "eviction" {
+			evicted = true
+		}
+		if a.GetVerb() == "delete" {
+			t.Errorf("restart_pod must evict, not delete: %v", a)
+		}
+	}
+	if !evicted {
+		t.Error("expected the MCP call to evict the pod through pods/eviction")
 	}
 }
 
@@ -228,12 +292,16 @@ func TestClient_NewClient_FailsWithWrongToken(t *testing.T) {
 // CallToolResult.IsError with the message in Content, not as a Go error from
 // session.CallTool. A RestartPod that only checked the transport-level error
 // would treat a genuine Kubernetes failure as success — dangerous for a
-// remediation client. Forcing the fake clientset's Delete to fail proves the
+// remediation client. Forcing the fake clientset's eviction to fail proves the
 // error still reaches the caller.
 func TestClient_RestartPod_SurfacesToolError(t *testing.T) {
 	ctx := context.Background()
-	clientset := fake.NewSimpleClientset()
-	clientset.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+	isController := true
+	clientset := fake.NewSimpleClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "web-1", Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "web-abc123", Controller: &isController}},
+	}})
+	clientset.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("simulated api server failure")
 	})
 
@@ -475,5 +543,172 @@ func TestClient_ScaleDeployment_SurfacesToolError(t *testing.T) {
 
 	if _, err := client.ScaleDeployment(ctx, "default", "orphan", 3); err == nil {
 		t.Fatal("expected ScaleDeployment to surface the tool-level error, got nil")
+	}
+}
+
+// TestClient_RolloutRestart_CallsToolAndReturnsDeploymentName round-trips a
+// real rollout_restart MCP call and checks both the returned deployment name
+// and that the pod template was stamped on the (fake) cluster.
+func TestClient_RolloutRestart_CallsToolAndReturnsDeploymentName(t *testing.T) {
+	ctx := context.Background()
+	depUID := types.UID("dep-uid-1")
+	replicas := int32(3)
+
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: depUID},
+		Spec:       appsv1.DeploymentSpec{Replicas: &replicas},
+	}
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "web-abc123",
+			Namespace:       "default",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "web", UID: depUID}},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "web-abc123-xyz",
+			Namespace:       "default",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "web-abc123"}},
+		},
+	}
+
+	clientset := fake.NewSimpleClientset(deployment, rs, pod)
+	ts := startTestServer(t, "test-token", clientset)
+
+	client, err := mcpexecute.NewClient(ctx, ts.URL, "test-token")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	name, err := client.RolloutRestart(ctx, "default", "web-abc123-xyz")
+	if err != nil {
+		t.Fatalf("RolloutRestart: %v", err)
+	}
+	if name != "web" {
+		t.Errorf("expected resolved deployment name %q, got %q", "web", name)
+	}
+
+	updated, err := clientset.AppsV1().Deployments("default").Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get deployment after restart: %v", err)
+	}
+	if updated.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] == "" {
+		t.Errorf("expected restartedAt on the pod template, got %v", updated.Spec.Template.Annotations)
+	}
+}
+
+// A refusal (here: a single replica) must reach the caller as an error.
+func TestClient_RolloutRestart_SurfacesRefusal(t *testing.T) {
+	ctx := context.Background()
+	depUID := types.UID("dep-uid-1")
+	replicas := int32(1)
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: depUID},
+		Spec:       appsv1.DeploymentSpec{Replicas: &replicas},
+	}
+	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
+		Name: "web-abc123", Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "web", UID: depUID}},
+	}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "web-abc123-xyz", Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "web-abc123"}},
+	}}
+	ts := startTestServer(t, "test-token", fake.NewSimpleClientset(deployment, rs, pod))
+
+	client, err := mcpexecute.NewClient(ctx, ts.URL, "test-token")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if _, err := client.RolloutRestart(ctx, "default", "web-abc123-xyz"); err == nil || !strings.Contains(err.Error(), "needs a human") {
+		t.Fatalf("expected the refusal to reach the caller, got: %v", err)
+	}
+}
+
+func loosenFixture(timeout int32) (*appsv1.Deployment, *appsv1.ReplicaSet, *corev1.Pod) {
+	depUID := types.UID("dep-uid-1")
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: depUID},
+		Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name:           "app",
+			LivenessProbe:  &corev1.Probe{TimeoutSeconds: timeout, PeriodSeconds: 10, FailureThreshold: 3},
+			ReadinessProbe: &corev1.Probe{TimeoutSeconds: 1},
+		}}}}},
+	}
+	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
+		Name: "web-abc123", Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "web", UID: depUID}},
+	}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "web-abc123-xyz", Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "web-abc123"}},
+	}}
+	return deployment, rs, pod
+}
+
+// TestClient_LoosenProbes_CallsToolAndReturnsDeploymentName round-trips a real
+// loosen_probes MCP call: the chosen probe's fields are raised on the (fake)
+// cluster, the other probe is left alone, and the Deployment name comes back.
+func TestClient_LoosenProbes_CallsToolAndReturnsDeploymentName(t *testing.T) {
+	ctx := context.Background()
+	deployment, rs, pod := loosenFixture(1)
+	clientset := fake.NewSimpleClientset(deployment, rs, pod)
+	ts := startTestServer(t, "test-token", clientset)
+
+	client, err := mcpexecute.NewClient(ctx, ts.URL, "test-token")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	name, err := client.LoosenProbes(ctx, "default", "web-abc123-xyz", "liveness", map[string]int32{"timeout_seconds": 8, "failure_threshold": 6})
+	if err != nil {
+		t.Fatalf("LoosenProbes: %v", err)
+	}
+	if name != "web" {
+		t.Errorf("expected resolved deployment name %q, got %q", "web", name)
+	}
+	updated, err := clientset.AppsV1().Deployments("default").Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := updated.Spec.Template.Spec.Containers[0]
+	if c.LivenessProbe.TimeoutSeconds != 8 || c.LivenessProbe.FailureThreshold != 6 || c.LivenessProbe.PeriodSeconds != 10 {
+		t.Errorf("liveness probe = %+v, want timeout 8, threshold 6, period untouched", c.LivenessProbe)
+	}
+	if c.ReadinessProbe.TimeoutSeconds != 1 {
+		t.Errorf("readiness probe must be untouched: %+v", c.ReadinessProbe)
+	}
+}
+
+// Only the requested fields travel: an absent field is not sent as zero, which
+// the executor would reject as out of range.
+func TestClient_LoosenProbes_SendsOnlyTheRequestedFields(t *testing.T) {
+	ctx := context.Background()
+	deployment, rs, pod := loosenFixture(1)
+	ts := startTestServer(t, "test-token", fake.NewSimpleClientset(deployment, rs, pod))
+	client, err := mcpexecute.NewClient(ctx, ts.URL, "test-token")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if _, err := client.LoosenProbes(ctx, "default", "web-abc123-xyz", "liveness", map[string]int32{"period_seconds": 30}); err != nil {
+		t.Fatalf("a single field must be enough: %v", err)
+	}
+}
+
+// A refusal (nothing to raise, bad value) must reach the caller as an error.
+func TestClient_LoosenProbes_SurfacesRefusals(t *testing.T) {
+	ctx := context.Background()
+	deployment, rs, pod := loosenFixture(20)
+	ts := startTestServer(t, "test-token", fake.NewSimpleClientset(deployment, rs, pod))
+	client, err := mcpexecute.NewClient(ctx, ts.URL, "test-token")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if _, err := client.LoosenProbes(ctx, "default", "web-abc123-xyz", "liveness", map[string]int32{"timeout_seconds": 5}); err == nil || !strings.Contains(err.Error(), "nothing to loosen") {
+		t.Fatalf("want the nothing-to-loosen refusal, got: %v", err)
+	}
+	if _, err := client.LoosenProbes(ctx, "default", "web-abc123-xyz", "liveness", map[string]int32{"timeout_seconds": 99}); err == nil || !strings.Contains(err.Error(), "timeout_seconds") {
+		t.Fatalf("want the range error naming the field, got: %v", err)
 	}
 }

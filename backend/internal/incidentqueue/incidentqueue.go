@@ -89,6 +89,12 @@ func (c *Client) PublishPendingIncident(ctx context.Context, incidentID string, 
 	return err
 }
 
+// Conn is the NATS connection, for the chat's request-reply, which shares it
+// rather than opening a second one.
+func (c *Client) Conn() *nats.Conn {
+	return c.nc
+}
+
 func (c *Client) Close() {
 	c.nc.Close()
 }

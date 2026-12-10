@@ -178,3 +178,34 @@ subchart's own fullname logic.
 {{- define "sage.natsUrl" -}}
 nats://{{ .Values.nats.fullnameOverride }}:4222
 {{- end -}}
+
+{{/*
+One container env entry sourced from a single key of the chart's Secret (or the
+bring-your-own secrets.existingSecret), under the same name as the key. Call as
+  include "sage.secretEnv" (dict "ctx" . "key" "DATABASE_URL")
+and add "optional" true for keys that may be absent. Deployments list the keys
+they read with this instead of envFrom of the whole Secret, which would hand
+every pod every credential.
+*/}}
+{{- define "sage.secretEnv" -}}
+- name: {{ .key }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "sage.secretName" .ctx }}
+      key: {{ .key }}
+      {{- if .optional }}
+      optional: true
+      {{- end }}
+{{- end -}}
+
+{{/*
+Inert stand-ins for the variables settings.Load() insists on although a given
+binary never uses them (see the mcp Deployments). A literal, never the real
+credential. Call as include "sage.unusedEnv" (list "DATABASE_URL" ...).
+*/}}
+{{- define "sage.unusedEnv" -}}
+{{- range . }}
+- name: {{ . }}
+  value: "unused-by-this-component"
+{{- end }}
+{{- end -}}

@@ -22,8 +22,9 @@ backend:
     pathType: Prefix
     # Optional extra Exact path for the live topology WebSocket, e.g.
     # "/ws/topology". Empty (default) = not exposed through the Ingress.
-    # Auth is a ?token= query parameter (dev-only; see router.go), so only
-    # expose it over TLS and on a trusted network.
+    # Auth is a single-use ticket (?ticket=) from the signed-in API, or the
+    # legacy ?token= when topologyWsToken is set (dev-only; see router.go), so
+    # only expose it over TLS and on a trusted network.
     wsPath: ""
     annotations: {}
     tls: []
@@ -83,6 +84,21 @@ mcpReadonly:
 
 ai:
   replicaCount: 1
+  # How incidents are diagnosed. "llm_first": the model investigates every
+  # incident with the read-only tools and picks among the enabled actions (rule
+  # diagnosis only if the model call fails). "rules_first": CrashLoopBackOff and
+  # ProbeFailure are answered by a fixed rule (restart_pod) and the model is not
+  # asked; cheaper, but SAGE then only ever restarts a pod for those two.
+  diagnosisStrategy: llm_first
+  # Tokens (input plus output, as the provider reports them) the investigations
+  # of ONE ai replica may use per UTC day. Once reached, an incident a rule can
+  # answer (CrashLoopBackOff, ProbeFailure: restart_pod) gets the rule's answer
+  # without asking the model, and one no rule matches is still investigated.
+  # Counted in memory: it resets when the pod restarts and each replica counts
+  # for itself. 0 = no budget.
+  diagnosisDailyTokenBudget: 0
+  # Hard cap on the tokens the model may write in one call.
+  llmMaxOutputTokens: 2048
   image:
     repository: ""
     tag: ""
@@ -97,9 +113,72 @@ mcpReadonlyToken: ""
 diagnosisCallbackToken: ""
 # Token for the browser-facing /ws/topology stream (passed as ?token=, so it
 # is visible to browsers: use a dedicated value, never mcpReadonlyToken).
-# Optional, no default: empty disables /ws/topology (404) and the backend
-# logs that at startup.
+# Optional, no default: it only enables the legacy ?token= login for
+# scripts. Empty disables that legacy token; browsers keep using single-use
+# tickets minted by the signed-in API, so the topology stream still works.
 topologyWsToken: ""
+
+# Product web app (sign-in, clusters, incidents, settings). Everything here is
+# optional and secure by default; the browser talks to the web app, which
+# proxies /api/* to the backend. This chart does not deploy the web app.
+auth:
+  # Lets anyone who can open the sign-up page create a viewer account once the
+  # first admin exists. Leave false unless the app is on a trusted network.
+  allowSignup: false
+  # Marks the session cookie Secure. Set false ONLY for plain-HTTP local
+  # testing; browsers drop Secure cookies on http://.
+  cookieSecure: true
+  # Browser origins (scheme://host[:port], no path) the backend accepts for
+  # state-changing requests AND for the /ws/topology WebSocket. Behind the web
+  # app's proxy the browser still sends its own origin, so list the web app's
+  # public origin, e.g. ["https://sage.example.com"]. Empty rejects every
+  # browser request (the backend logs a warning at startup).
+  allowedOrigins: []
+  # Needed once, to create the first admin. Empty (recommended) makes the
+  # backend generate one and print it a single time in its log:
+  #   kubectl logs deploy/<release>-backend -n <ns> | grep "setup token"
+  # If you set it, use at least 16 random characters.
+  setupToken: ""
+
+# Base64 of 32 random bytes (openssl rand -base64 32). Encrypts credentials
+# (LLM key, Slack, Langfuse) entered on the Settings page. Empty turns that
+# feature off: the page answers "credential storage is not enabled". Losing or
+# changing the key makes stored credentials unreadable.
+settingsEncryptionKey: ""
+
+# Bearer token ai/ uses to read the stored LLM settings from the backend
+# (GET /internal/runtime-config). Empty disables the endpoint and ai/ keeps
+# using its environment. Use a dedicated value, not diagnosisCallbackToken.
+runtimeConfigToken: ""
+
+# Name shown for the cluster SAGE itself runs in.
+clusterName: in-cluster
+
+# CIDRs of the proxies/ingress whose X-Forwarded-For header the backend trusts
+# when rate-limiting by client address. Empty = loopback and private ranges
+# (10/8, 172.16/12, 192.168/16, fc00::/7). A non-empty list REPLACES that
+# default, so include every proxy range. Agent heartbeats are limited per
+# client address (120/min): the ingress in front of the backend must APPEND the
+# real peer to X-Forwarded-For (nginx and most ingress controllers do),
+# otherwise all agents share one address and one budget. External agent
+# clusters reach POST /api/agent/v1/heartbeat on the backend; the chart's
+# Ingress does not expose that path, so publishing it is a separate route you
+# add.
+trustedProxyCidrs: []
+
+# Social sign-in. A provider is on only when both its client id and secret are
+# set and redirectBase is set. redirectBase is the browser-visible origin of
+# the web app (NOT the backend's address); each provider's callback URL is
+# <redirectBase>/api/auth/oauth/<provider>/callback. The web app's /api proxy
+# must pass the backend's 302 Location and Set-Cookie headers through.
+oauth:
+  redirectBase: ""
+  github:
+    clientId: ""
+    clientSecret: ""
+  google:
+    clientId: ""
+    clientSecret: ""
 
 llm:
   provider: ""   # "anthropic" | "openai" | "openrouter" | "google"
@@ -139,9 +218,32 @@ secrets:
   # Name of a pre-existing Secret with keys DATABASE_URL, SLACK_BOT_TOKEN,
   # SLACK_SIGNING_SECRET, MCP_EXECUTE_TOKEN, MCP_READONLY_TOKEN,
   # DIAGNOSIS_CALLBACK_TOKEN, and LLM_API_KEY (plus optional
-  # TOPOLOGY_WS_TOKEN to enable /ws/topology). When set, the chart's own
-  # secret.yaml is skipped entirely and slack.*/mcpExecuteToken/database
-  # values above are ignored — you own the Secret's lifecycle.
+  # TOPOLOGY_WS_TOKEN to enable the legacy ?token= topology login, and the optional keys
+  # SETTINGS_ENCRYPTION_KEY, SETUP_TOKEN, RUNTIME_CONFIG_TOKEN,
+  # OAUTH_GITHUB_CLIENT_SECRET and OAUTH_GOOGLE_CLIENT_SECRET for the product
+  # web app; each is used only if present). When set, the chart's own
+  # secret.yaml is skipped entirely and slack.*/mcpExecuteToken/database/
+  # settingsEncryptionKey/auth.setupToken/runtimeConfigToken/oauth.*.clientSecret
+  # values above are ignored — you own the Secret's lifecycle. Rolling the pods
+  # after you change it is also yours to do (the chart cannot checksum it).
+  # No pod loads the whole Secret (no envFrom secretRef); each Deployment lists
+  # only the keys its process reads, as secretKeyRef entries with the key names
+  # unchanged. Per pod:
+  #   backend:      DATABASE_URL, SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET,
+  #                 MCP_EXECUTE_TOKEN, MCP_READONLY_TOKEN, DIAGNOSIS_CALLBACK_TOKEN
+  #                 (required), plus optional LLM_API_KEY, LANGFUSE_SECRET_KEY
+  #                 (when langfuse.enabled; both presence-only), TOPOLOGY_WS_TOKEN,
+  #                 SETTINGS_ENCRYPTION_KEY, SETUP_TOKEN, RUNTIME_CONFIG_TOKEN,
+  #                 OAUTH_GITHUB_CLIENT_SECRET, OAUTH_GOOGLE_CLIENT_SECRET
+  #   ai:           DIAGNOSIS_CALLBACK_TOKEN, MCP_READONLY_TOKEN, LLM_API_KEY
+  #                 (required), plus optional RUNTIME_CONFIG_TOKEN and
+  #                 LANGFUSE_SECRET_KEY (when langfuse.enabled)
+  #   mcp-readonly: MCP_READONLY_TOKEN only
+  #   mcp-execute:  MCP_EXECUTE_TOKEN only
+  # The two mcp servers share settings.Load(), which exits unless DATABASE_URL,
+  # the Slack keys and the other tokens are non-empty; they get an inert literal
+  # for those, never the real values. Optional keys are skipped by the pod when
+  # absent from the Secret.
   existingSecret: ""
 
 postgresql:

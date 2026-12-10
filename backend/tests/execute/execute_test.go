@@ -2,12 +2,15 @@ package execute_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,20 +23,51 @@ import (
 	"sre-platform/backend/internal/execute"
 )
 
-func TestRestartPod_DeletesExistingPod(t *testing.T) {
+// controlledPod is a pod owned by a ReplicaSet controller, the shape every
+// Deployment-managed pod has.
+func controlledPod(name string) *corev1.Pod {
+	isController := true
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: name, Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "web-abc123", Controller: &isController}},
+	}}
+}
+
+// podActions returns the recorded create/delete calls aimed at pods or their
+// eviction subresource, as "verb/subresource" strings.
+func podActions(clientset *fake.Clientset) []string {
+	var out []string
+	for _, a := range clientset.Actions() {
+		if a.GetResource().Resource != "pods" || a.GetVerb() == "get" || a.GetVerb() == "list" {
+			continue
+		}
+		out = append(out, a.GetVerb()+"/"+a.GetSubresource())
+	}
+	return out
+}
+
+// client-go's fake records an eviction as a create on pods/eviction and does
+// not remove the pod, so the call itself is what is asserted.
+func TestRestartPod_EvictsInsteadOfDeleting(t *testing.T) {
 	ctx := context.Background()
-	clientset := fake.NewSimpleClientset(&corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: "default"},
-	})
+	clientset := fake.NewSimpleClientset(controlledPod("web-1"))
 
 	e := execute.NewExecutor(clientset)
 	if err := e.RestartPod(ctx, "default", "web-1"); err != nil {
 		t.Fatalf("RestartPod: %v", err)
 	}
 
-	_, err := clientset.CoreV1().Pods("default").Get(ctx, "web-1", metav1.GetOptions{})
-	if !apierrors.IsNotFound(err) {
-		t.Errorf("expected pod to be deleted, got err=%v", err)
+	if got := podActions(clientset); len(got) != 1 || got[0] != "create/eviction" {
+		t.Fatalf("pod mutations = %v, want exactly [create/eviction] (never a delete)", got)
+	}
+	var ev *policyv1.Eviction
+	for _, a := range clientset.Actions() {
+		if c, ok := a.(k8stesting.CreateAction); ok && a.GetSubresource() == "eviction" {
+			ev, _ = c.GetObject().(*policyv1.Eviction)
+		}
+	}
+	if ev == nil || ev.Name != "web-1" || ev.Namespace != "default" {
+		t.Errorf("eviction object = %+v, want pod default/web-1", ev)
 	}
 }
 
@@ -44,6 +78,94 @@ func TestRestartPod_IdempotentWhenAlreadyGone(t *testing.T) {
 	e := execute.NewExecutor(clientset)
 	if err := e.RestartPod(ctx, "default", "already-gone"); err != nil {
 		t.Fatalf("expected RestartPod to succeed idempotently on a missing pod, got: %v", err)
+	}
+	if got := podActions(clientset); len(got) != 0 {
+		t.Errorf("a missing pod must not be evicted or deleted, got %v", got)
+	}
+}
+
+// The pod can disappear between our Get and the eviction.
+func TestRestartPod_NotFoundOnEvictionIsSuccess(t *testing.T) {
+	ctx := context.Background()
+	clientset := fake.NewSimpleClientset(controlledPod("web-1"))
+	clientset.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "eviction" {
+			return false, nil, nil
+		}
+		return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "web-1")
+	})
+
+	if err := execute.NewExecutor(clientset).RestartPod(ctx, "default", "web-1"); err != nil {
+		t.Fatalf("expected success when the pod vanished mid-eviction, got: %v", err)
+	}
+}
+
+// A PodDisruptionBudget answers an eviction with HTTP 429. That is a refusal,
+// not something to work around by deleting the pod.
+func TestRestartPod_BlockedByPodDisruptionBudgetNeedsAHumanAndNeverDeletes(t *testing.T) {
+	ctx := context.Background()
+	clientset := fake.NewSimpleClientset(controlledPod("web-1"))
+	clientset.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "eviction" {
+			return false, nil, nil
+		}
+		return true, nil, apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 10)
+	})
+
+	err := execute.NewExecutor(clientset).RestartPod(ctx, "default", "web-1")
+	if err == nil {
+		t.Fatal("expected an error when a PodDisruptionBudget blocks the eviction")
+	}
+	for _, want := range []string{"PodDisruptionBudget", "needs a human"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q should mention %q", err, want)
+		}
+	}
+	for _, a := range podActions(clientset) {
+		if strings.HasPrefix(a, "delete/") {
+			t.Fatalf("fell back to %s after the PodDisruptionBudget refused", a)
+		}
+	}
+}
+
+func TestRestartPod_OtherEvictionErrorsPropagate(t *testing.T) {
+	ctx := context.Background()
+	clientset := fake.NewSimpleClientset(controlledPod("web-1"))
+	clientset.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("simulated api server failure")
+	})
+	if err := execute.NewExecutor(clientset).RestartPod(ctx, "default", "web-1"); err == nil || !strings.Contains(err.Error(), "simulated api server failure") {
+		t.Fatalf("expected the api error to reach the caller, got: %v", err)
+	}
+}
+
+func TestRestartPod_RefusesPodsWithoutAReplacingController(t *testing.T) {
+	isController := true
+	cases := map[string]*corev1.Pod{
+		"no owner": {ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default"}},
+		"owner that is not a controller": {ObjectMeta: metav1.ObjectMeta{
+			Name: "p", Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "rs"}},
+		}},
+		"daemonset": {ObjectMeta: metav1.ObjectMeta{
+			Name: "p", Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "DaemonSet", Name: "agent", Controller: &isController}},
+		}},
+	}
+	for name, pod := range cases {
+		t.Run(name, func(t *testing.T) {
+			clientset := fake.NewSimpleClientset(pod)
+			err := execute.NewExecutor(clientset).RestartPod(context.Background(), "default", "p")
+			if err == nil {
+				t.Fatal("expected a refusal")
+			}
+			if !strings.Contains(err.Error(), "needs a human") {
+				t.Errorf("error %q should say the case needs a human", err)
+			}
+			if got := podActions(clientset); len(got) != 0 {
+				t.Errorf("a refused pod must not be evicted or deleted, got %v", got)
+			}
+		})
 	}
 }
 
@@ -471,5 +593,447 @@ func TestRollbackDeployment_ErrorsWhenDeploymentMissingRevisionAnnotation(t *tes
 	}
 	if !strings.Contains(err.Error(), "missing") || !strings.Contains(err.Error(), "revision") {
 		t.Errorf("expected error to mention the missing revision annotation, got: %v", err)
+	}
+}
+
+// rolloutFixture builds a Deployment (with an existing template annotation to
+// prove it survives) plus its ReplicaSet and pod. replicas nil means the field
+// is unset, which Kubernetes treats as 1.
+func rolloutFixture(replicas *int32, paused bool) (*appsv1.Deployment, *appsv1.ReplicaSet, *corev1.Pod, string) {
+	deployment, rs, pod, podName := deploymentOwnerChain("web", types.UID("dep-uid-1"), []corev1.Container{containerFixture("app")})
+	deployment.Spec.Replicas = replicas
+	deployment.Spec.Paused = paused
+	deployment.Spec.Template.Annotations = map[string]string{"team": "payments"}
+	return deployment, rs, pod, podName
+}
+
+func int32Ptr(v int32) *int32 { return &v }
+
+func TestRolloutRestart_StampsRestartedAtOnThePodTemplate(t *testing.T) {
+	ctx := context.Background()
+	deployment, rs, pod, podName := rolloutFixture(int32Ptr(3), false)
+	clientset := fake.NewSimpleClientset(deployment, rs, pod)
+	before := time.Now().Add(-time.Second)
+
+	name, err := execute.NewExecutor(clientset).RolloutRestart(ctx, "default", podName)
+	if err != nil {
+		t.Fatalf("RolloutRestart: %v", err)
+	}
+	if name != "web" {
+		t.Errorf("deployment name = %q, want web", name)
+	}
+
+	updated, err := clientset.AppsV1().Deployments("default").Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ann := updated.Spec.Template.Annotations
+	stamp, err := time.Parse(time.RFC3339, ann["kubectl.kubernetes.io/restartedAt"])
+	if err != nil {
+		t.Fatalf("restartedAt = %q, want an RFC3339 time: %v", ann["kubectl.kubernetes.io/restartedAt"], err)
+	}
+	if stamp.Before(before) || stamp.After(time.Now().Add(time.Second)) {
+		t.Errorf("restartedAt = %s, want the current time", stamp)
+	}
+	if ann["team"] != "payments" {
+		t.Errorf("existing template annotations were lost: %v", ann)
+	}
+	if updated.Spec.Replicas == nil || *updated.Spec.Replicas != 3 {
+		t.Errorf("replicas changed: %v", updated.Spec.Replicas)
+	}
+}
+
+func TestRolloutRestart_RefusesWhenItWouldCauseDowntimeOrCannotRun(t *testing.T) {
+	cases := map[string]struct {
+		replicas *int32
+		paused   bool
+		want     string
+	}{
+		"paused":            {int32Ptr(3), true, "paused"},
+		"one replica":       {int32Ptr(1), false, "fewer than 2 replicas"},
+		"zero replicas":     {int32Ptr(0), false, "fewer than 2 replicas"},
+		"replicas unset":    {nil, false, "fewer than 2 replicas"},
+		"paused and single": {int32Ptr(1), true, "paused"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			deployment, rs, pod, podName := rolloutFixture(tc.replicas, tc.paused)
+			clientset := fake.NewSimpleClientset(deployment, rs, pod)
+
+			_, err := execute.NewExecutor(clientset).RolloutRestart(ctx, "default", podName)
+			if err == nil {
+				t.Fatal("expected a refusal")
+			}
+			if !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "needs a human") {
+				t.Errorf("error %q should mention %q and say a human is needed", err, tc.want)
+			}
+			updated, _ := clientset.AppsV1().Deployments("default").Get(ctx, "web", metav1.GetOptions{})
+			if _, ok := updated.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"]; ok {
+				t.Error("a refused restart must not touch the Deployment")
+			}
+		})
+	}
+}
+
+func TestRolloutRestart_ErrorsWhenPodHasNoDeployment(t *testing.T) {
+	clientset := fake.NewSimpleClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "orphan", Namespace: "default"}})
+	_, err := execute.NewExecutor(clientset).RolloutRestart(context.Background(), "default", "orphan")
+	if err == nil || !strings.Contains(err.Error(), "ReplicaSet") {
+		t.Fatalf("expected a not-Deployment-managed error, got: %v", err)
+	}
+}
+
+// probeContainer is a container whose probes carry non-default values for
+// every timing field plus an HTTP handler, so a test can prove LoosenProbes
+// changes only the requested field and leaves the rest alone.
+func probeContainer(name string, liveness *corev1.Probe) corev1.Container {
+	c := containerFixture(name)
+	c.LivenessProbe = liveness
+	return c
+}
+
+func httpProbe(timeout, failures, delay, period int32) *corev1.Probe {
+	return &corev1.Probe{
+		ProbeHandler:        corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/healthz"}},
+		TimeoutSeconds:      timeout,
+		FailureThreshold:    failures,
+		InitialDelaySeconds: delay,
+		PeriodSeconds:       period,
+	}
+}
+
+func probeDeployment(replicas *int32, paused bool, containers ...corev1.Container) (*appsv1.Deployment, *appsv1.ReplicaSet, *corev1.Pod, string) {
+	deployment, rs, pod, podName := deploymentOwnerChain("web", types.UID("dep-uid-1"), containers)
+	deployment.Spec.Replicas = replicas
+	deployment.Spec.Paused = paused
+	return deployment, rs, pod, podName
+}
+
+func loosen(t *testing.T, clientset *fake.Clientset, podName, probe string, changes map[string]int32) (string, error) {
+	t.Helper()
+	return execute.NewExecutor(clientset).LoosenProbes(context.Background(), "default", podName, probe, changes)
+}
+
+func deploymentOf(t *testing.T, clientset *fake.Clientset) *appsv1.Deployment {
+	t.Helper()
+	d, err := clientset.AppsV1().Deployments("default").Get(context.Background(), "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// deploymentPatches returns the bodies of every patch sent to a Deployment.
+func deploymentPatches(clientset *fake.Clientset) []string {
+	var out []string
+	for _, a := range clientset.Actions() {
+		if p, ok := a.(k8stesting.PatchAction); ok && a.GetResource().Resource == "deployments" {
+			out = append(out, string(p.GetPatch()))
+		}
+	}
+	return out
+}
+
+func TestLoosenProbes_RaisesOnlyTheRequestedFieldsAndLeavesTheRestAlone(t *testing.T) {
+	deployment, rs, pod, podName := probeDeployment(int32Ptr(1), false, probeContainer("app", httpProbe(2, 4, 15, 20)))
+	clientset := fake.NewSimpleClientset(deployment, rs, pod)
+
+	name, err := loosen(t, clientset, podName, "liveness", map[string]int32{"timeout_seconds": 10, "failure_threshold": 8})
+	if err != nil {
+		t.Fatalf("LoosenProbes: %v", err)
+	}
+	if name != "web" {
+		t.Errorf("deployment name = %q, want web", name)
+	}
+	p := deploymentOf(t, clientset).Spec.Template.Spec.Containers[0].LivenessProbe
+	if p.TimeoutSeconds != 10 || p.FailureThreshold != 8 {
+		t.Errorf("requested fields not raised: %+v", p)
+	}
+	if p.InitialDelaySeconds != 15 || p.PeriodSeconds != 20 {
+		t.Errorf("fields that were not requested changed: delay=%d period=%d", p.InitialDelaySeconds, p.PeriodSeconds)
+	}
+	if p.HTTPGet == nil || p.HTTPGet.Path != "/healthz" {
+		t.Errorf("probe handler was lost: %+v", p.ProbeHandler)
+	}
+	if got := deploymentPatches(clientset); len(got) != 1 {
+		t.Errorf("want exactly one patch, got %v", got)
+	}
+}
+
+func TestLoosenProbes_WorksOnEachProbeKind(t *testing.T) {
+	for _, kind := range []string{"liveness", "readiness", "startup"} {
+		t.Run(kind, func(t *testing.T) {
+			c := containerFixture("app")
+			p := httpProbe(1, 3, 0, 10)
+			switch kind {
+			case "liveness":
+				c.LivenessProbe = p
+			case "readiness":
+				c.ReadinessProbe = p
+			case "startup":
+				c.StartupProbe = p
+			}
+			deployment, rs, pod, podName := probeDeployment(int32Ptr(2), false, c)
+			clientset := fake.NewSimpleClientset(deployment, rs, pod)
+
+			if _, err := loosen(t, clientset, podName, kind, map[string]int32{"period_seconds": 30}); err != nil {
+				t.Fatalf("LoosenProbes: %v", err)
+			}
+			got := deploymentOf(t, clientset).Spec.Template.Spec.Containers[0]
+			var updated *corev1.Probe
+			switch kind {
+			case "liveness":
+				updated = got.LivenessProbe
+			case "readiness":
+				updated = got.ReadinessProbe
+			case "startup":
+				updated = got.StartupProbe
+			}
+			if updated == nil || updated.PeriodSeconds != 30 {
+				t.Errorf("%s probe not raised: %+v", kind, updated)
+			}
+		})
+	}
+}
+
+func TestLoosenProbes_NeverLowersAndSkipsValuesAtOrBelowTheCurrentOne(t *testing.T) {
+	deployment, rs, pod, podName := probeDeployment(int32Ptr(1), false, probeContainer("app", httpProbe(10, 3, 30, 20)))
+	clientset := fake.NewSimpleClientset(deployment, rs, pod)
+
+	// timeout 5 < current 10 and period 20 == current 20 are skipped; only the
+	// failure threshold really rises.
+	if _, err := loosen(t, clientset, podName, "liveness", map[string]int32{"timeout_seconds": 5, "period_seconds": 20, "failure_threshold": 6}); err != nil {
+		t.Fatalf("LoosenProbes: %v", err)
+	}
+	p := deploymentOf(t, clientset).Spec.Template.Spec.Containers[0].LivenessProbe
+	if p.TimeoutSeconds != 10 || p.PeriodSeconds != 20 || p.InitialDelaySeconds != 30 {
+		t.Errorf("a value was lowered or changed: %+v", p)
+	}
+	if p.FailureThreshold != 6 {
+		t.Errorf("failure threshold = %d, want 6", p.FailureThreshold)
+	}
+	patches := deploymentPatches(clientset)
+	if len(patches) != 1 || strings.Contains(patches[0], "timeoutSeconds") || strings.Contains(patches[0], "periodSeconds") {
+		t.Errorf("the patch must carry only the raised field, got %v", patches)
+	}
+}
+
+func TestLoosenProbes_NothingToLoosenIsAnErrorAndSendsNoPatch(t *testing.T) {
+	cases := map[string]struct {
+		container corev1.Container
+		probe     string
+		changes   map[string]int32
+	}{
+		"everything already higher": {probeContainer("app", httpProbe(10, 6, 30, 20)), "liveness", map[string]int32{"timeout_seconds": 5, "failure_threshold": 5}},
+		"equal values":              {probeContainer("app", httpProbe(10, 6, 30, 20)), "liveness", map[string]int32{"timeout_seconds": 10}},
+		"no such probe on the pod":  {probeContainer("app", httpProbe(1, 3, 0, 10)), "readiness", map[string]int32{"timeout_seconds": 10}},
+		"no probes at all":          {containerFixture("app"), "liveness", map[string]int32{"timeout_seconds": 10}},
+		"initial delay of zero":     {probeContainer("app", httpProbe(1, 3, 0, 10)), "liveness", map[string]int32{"initial_delay_seconds": 0}},
+		// Unset fields mean the API-server defaults: timeout 1, period 10, threshold 3.
+		"unset timeout is 1":     {probeContainer("app", httpProbe(0, 0, 0, 0)), "liveness", map[string]int32{"timeout_seconds": 1}},
+		"unset period is 10":     {probeContainer("app", httpProbe(0, 0, 0, 0)), "liveness", map[string]int32{"period_seconds": 10}},
+		"unset threshold is 3":   {probeContainer("app", httpProbe(0, 0, 0, 0)), "liveness", map[string]int32{"failure_threshold": 3}},
+		"unset delay is 0":       {probeContainer("app", httpProbe(0, 0, 0, 0)), "liveness", map[string]int32{"initial_delay_seconds": 0}},
+		"lower than the default": {probeContainer("app", httpProbe(0, 0, 0, 0)), "liveness", map[string]int32{"period_seconds": 5}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			deployment, rs, pod, podName := probeDeployment(int32Ptr(1), false, tc.container)
+			clientset := fake.NewSimpleClientset(deployment, rs, pod)
+
+			_, err := loosen(t, clientset, podName, tc.probe, tc.changes)
+			if err == nil || !strings.Contains(err.Error(), "nothing to loosen") {
+				t.Fatalf("want a nothing-to-loosen error, got: %v", err)
+			}
+			if got := deploymentPatches(clientset); len(got) != 0 {
+				t.Errorf("nothing to loosen must not patch, got %v", got)
+			}
+		})
+	}
+}
+
+func TestLoosenProbes_UnsetFieldsCountAsTheAPIServerDefaults(t *testing.T) {
+	deployment, rs, pod, podName := probeDeployment(int32Ptr(1), false, probeContainer("app", httpProbe(0, 0, 0, 0)))
+	clientset := fake.NewSimpleClientset(deployment, rs, pod)
+
+	if _, err := loosen(t, clientset, podName, "liveness", map[string]int32{"timeout_seconds": 2, "failure_threshold": 4, "period_seconds": 11, "initial_delay_seconds": 1}); err != nil {
+		t.Fatalf("LoosenProbes: %v", err)
+	}
+	p := deploymentOf(t, clientset).Spec.Template.Spec.Containers[0].LivenessProbe
+	if p.TimeoutSeconds != 2 || p.FailureThreshold != 4 || p.PeriodSeconds != 11 || p.InitialDelaySeconds != 1 {
+		t.Errorf("fields above the defaults must be raised: %+v", p)
+	}
+}
+
+func TestLoosenProbes_PatchesOnlyContainersThatHaveThatProbeAndNeedIt(t *testing.T) {
+	app := probeContainer("app", httpProbe(1, 3, 0, 10))
+	sidecar := containerFixture("sidecar") // no probe: must never gain one
+	already := probeContainer("already", httpProbe(20, 3, 0, 10))
+	worker := probeContainer("worker", httpProbe(1, 3, 0, 10))
+	deployment, rs, pod, podName := probeDeployment(int32Ptr(1), false, app, sidecar, already, worker)
+	clientset := fake.NewSimpleClientset(deployment, rs, pod)
+
+	if _, err := loosen(t, clientset, podName, "liveness", map[string]int32{"timeout_seconds": 10}); err != nil {
+		t.Fatalf("LoosenProbes: %v", err)
+	}
+	patches := deploymentPatches(clientset)
+	if len(patches) != 1 {
+		t.Fatalf("want one patch, got %v", patches)
+	}
+	if !strings.Contains(patches[0], `"app"`) || !strings.Contains(patches[0], `"worker"`) {
+		t.Errorf("patch must name the containers that change: %s", patches[0])
+	}
+	if strings.Contains(patches[0], "sidecar") || strings.Contains(patches[0], "already") {
+		t.Errorf("patch must not touch containers without the probe or already above the value: %s", patches[0])
+	}
+
+	got := deploymentOf(t, clientset).Spec.Template.Spec.Containers
+	byName := map[string]corev1.Container{}
+	for _, c := range got {
+		byName[c.Name] = c
+	}
+	if byName["app"].LivenessProbe.TimeoutSeconds != 10 || byName["worker"].LivenessProbe.TimeoutSeconds != 10 {
+		t.Errorf("app and worker must be raised: %+v %+v", byName["app"].LivenessProbe, byName["worker"].LivenessProbe)
+	}
+	if byName["already"].LivenessProbe.TimeoutSeconds != 20 {
+		t.Errorf("a container already above the value was lowered: %+v", byName["already"].LivenessProbe)
+	}
+	if byName["sidecar"].LivenessProbe != nil || byName["sidecar"].ReadinessProbe != nil || byName["sidecar"].StartupProbe != nil {
+		t.Errorf("a probe was added to a container that had none: %+v", byName["sidecar"])
+	}
+	if len(got) != 4 {
+		t.Errorf("containers = %d, want the 4 that existed", len(got))
+	}
+}
+
+func TestLoosenProbes_OnlyTouchesTheRequestedProbeKind(t *testing.T) {
+	c := containerFixture("app")
+	c.LivenessProbe = httpProbe(1, 3, 0, 10)
+	c.ReadinessProbe = httpProbe(1, 3, 0, 10)
+	deployment, rs, pod, podName := probeDeployment(int32Ptr(1), false, c)
+	clientset := fake.NewSimpleClientset(deployment, rs, pod)
+
+	if _, err := loosen(t, clientset, podName, "readiness", map[string]int32{"timeout_seconds": 9}); err != nil {
+		t.Fatalf("LoosenProbes: %v", err)
+	}
+	got := deploymentOf(t, clientset).Spec.Template.Spec.Containers[0]
+	if got.ReadinessProbe.TimeoutSeconds != 9 || got.LivenessProbe.TimeoutSeconds != 1 {
+		t.Errorf("only readiness may change: readiness=%+v liveness=%+v", got.ReadinessProbe, got.LivenessProbe)
+	}
+}
+
+// A probe change on a single replica is a normal rolling update, so unlike
+// rollout_restart it does not need 2 replicas.
+func TestLoosenProbes_DoesNotNeedTwoReplicas(t *testing.T) {
+	for name, replicas := range map[string]*int32{"one": int32Ptr(1), "unset": nil} {
+		t.Run(name, func(t *testing.T) {
+			deployment, rs, pod, podName := probeDeployment(replicas, false, probeContainer("app", httpProbe(1, 3, 0, 10)))
+			clientset := fake.NewSimpleClientset(deployment, rs, pod)
+			if _, err := loosen(t, clientset, podName, "liveness", map[string]int32{"timeout_seconds": 5}); err != nil {
+				t.Fatalf("LoosenProbes with %s replica(s): %v", name, err)
+			}
+		})
+	}
+}
+
+func TestLoosenProbes_RefusesAPausedDeploymentAndPodsWithoutOne(t *testing.T) {
+	t.Run("paused", func(t *testing.T) {
+		deployment, rs, pod, podName := probeDeployment(int32Ptr(3), true, probeContainer("app", httpProbe(1, 3, 0, 10)))
+		clientset := fake.NewSimpleClientset(deployment, rs, pod)
+		_, err := loosen(t, clientset, podName, "liveness", map[string]int32{"timeout_seconds": 5})
+		if err == nil || !strings.Contains(err.Error(), "paused") || !strings.Contains(err.Error(), "needs a human") {
+			t.Fatalf("want a paused refusal that says a human is needed, got: %v", err)
+		}
+		if got := deploymentPatches(clientset); len(got) != 0 {
+			t.Errorf("a refused change must not patch, got %v", got)
+		}
+	})
+	t.Run("pod with no controller", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "orphan", Namespace: "default"}})
+		_, err := loosen(t, clientset, "orphan", "liveness", map[string]int32{"timeout_seconds": 5})
+		if err == nil || !strings.Contains(err.Error(), "ReplicaSet") {
+			t.Fatalf("want a not-Deployment-managed error, got: %v", err)
+		}
+	})
+	t.Run("replicaset with no Deployment", func(t *testing.T) {
+		rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "web-abc123", Namespace: "default"}}
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: "web-abc123-xyz", Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "web-abc123"}},
+		}}
+		clientset := fake.NewSimpleClientset(rs, pod)
+		_, err := loosen(t, clientset, "web-abc123-xyz", "liveness", map[string]int32{"timeout_seconds": 5})
+		if err == nil || !strings.Contains(err.Error(), "no Deployment owner") {
+			t.Fatalf("want a no-Deployment-owner error, got: %v", err)
+		}
+	})
+}
+
+// Every bad input rejects the whole action before the cluster is touched.
+func TestLoosenProbes_RejectsBadInputBeforeTouchingTheCluster(t *testing.T) {
+	cases := map[string]struct {
+		probe   string
+		changes map[string]int32
+	}{
+		"empty probe":             {"", map[string]int32{"timeout_seconds": 5}},
+		"unknown probe":           {"health", map[string]int32{"timeout_seconds": 5}},
+		"capitalised probe":       {"Liveness", map[string]int32{"timeout_seconds": 5}},
+		"no fields":               {"liveness", map[string]int32{}},
+		"nil fields":              {"liveness", nil},
+		"unknown field":           {"liveness", map[string]int32{"success_threshold": 2}},
+		"good field and bad name": {"liveness", map[string]int32{"timeout_seconds": 5, "termination_grace": 10}},
+		"timeout 0":               {"liveness", map[string]int32{"timeout_seconds": 0}},
+		"timeout 31":              {"liveness", map[string]int32{"timeout_seconds": 31}},
+		"threshold 0":             {"liveness", map[string]int32{"failure_threshold": 0}},
+		"threshold 11":            {"liveness", map[string]int32{"failure_threshold": 11}},
+		"delay -1":                {"liveness", map[string]int32{"initial_delay_seconds": -1}},
+		"delay 301":               {"liveness", map[string]int32{"initial_delay_seconds": 301}},
+		"period 0":                {"liveness", map[string]int32{"period_seconds": 0}},
+		"period 61":               {"liveness", map[string]int32{"period_seconds": 61}},
+		"one good one bad":        {"liveness", map[string]int32{"timeout_seconds": 5, "period_seconds": 61}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			deployment, rs, pod, podName := probeDeployment(int32Ptr(1), false, probeContainer("app", httpProbe(1, 3, 0, 10)))
+			clientset := fake.NewSimpleClientset(deployment, rs, pod)
+
+			if _, err := loosen(t, clientset, podName, tc.probe, tc.changes); err == nil {
+				t.Fatal("want an error")
+			}
+			if n := len(clientset.Actions()); n != 0 {
+				t.Errorf("a rejected action must not touch the cluster, got %d calls: %v", n, clientset.Actions())
+			}
+		})
+	}
+}
+
+func TestLoosenProbes_AcceptsTheBoundaryValues(t *testing.T) {
+	deployment, rs, pod, podName := probeDeployment(int32Ptr(1), false, probeContainer("app", httpProbe(1, 3, 0, 10)))
+	clientset := fake.NewSimpleClientset(deployment, rs, pod)
+
+	if _, err := loosen(t, clientset, podName, "liveness", map[string]int32{
+		"timeout_seconds": 30, "failure_threshold": 10, "initial_delay_seconds": 300, "period_seconds": 60,
+	}); err != nil {
+		t.Fatalf("the documented maximums must be accepted: %v", err)
+	}
+	p := deploymentOf(t, clientset).Spec.Template.Spec.Containers[0].LivenessProbe
+	if p.TimeoutSeconds != 30 || p.FailureThreshold != 10 || p.InitialDelaySeconds != 300 || p.PeriodSeconds != 60 {
+		t.Errorf("maximums not applied: %+v", p)
+	}
+}
+
+func TestLoosenProbes_SurfacesAPatchFailure(t *testing.T) {
+	deployment, rs, pod, podName := probeDeployment(int32Ptr(1), false, probeContainer("app", httpProbe(1, 3, 0, 10)))
+	clientset := fake.NewSimpleClientset(deployment, rs, pod)
+	clientset.PrependReactor("patch", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("forbidden")
+	})
+	name, err := loosen(t, clientset, podName, "liveness", map[string]int32{"timeout_seconds": 5})
+	if err == nil || !strings.Contains(err.Error(), "forbidden") {
+		t.Fatalf("want the patch error to surface, got: %v", err)
+	}
+	if name != "web" {
+		t.Errorf("deployment name = %q, want web even on failure", name)
 	}
 }

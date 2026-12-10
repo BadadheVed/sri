@@ -19,11 +19,33 @@ data:
   BACKEND_CALLBACK_URL: {{ include "sage.backendCallbackUrl" . | quote }}
   LLM_PROVIDER: {{ required "llm.provider is required (\"anthropic\", \"openai\", \"openrouter\", or \"google\")" .Values.llm.provider | quote }}
   LLM_MODEL: {{ required "llm.model is required" .Values.llm.model | quote }}
+  DIAGNOSIS_STRATEGY: {{ .Values.ai.diagnosisStrategy | default "llm_first" | quote }}
+  # int first: Helm reads YAML numbers as floats, and quote would print 2000000 as 2e+06.
+  DIAGNOSIS_DAILY_TOKEN_BUDGET: {{ .Values.ai.diagnosisDailyTokenBudget | default 0 | int | quote }}
+  LLM_MAX_OUTPUT_TOKENS: {{ .Values.ai.llmMaxOutputTokens | default 2048 | int | quote }}
   LANGFUSE_ENABLED: {{ .Values.langfuse.enabled | quote }}
   {{- if .Values.langfuse.enabled }}
   LANGFUSE_HOST: {{ required "langfuse.host is required when langfuse.enabled is true" .Values.langfuse.host | quote }}
   LANGFUSE_PUBLIC_KEY: {{ required "langfusePublicKey is required when langfuse.enabled is true" .Values.langfusePublicKey | quote }}
   LANGFUSE_PROMPT_CACHE_TTL_SECONDS: {{ .Values.langfuse.promptCacheTtlSeconds | quote }}
+  {{- end }}
+  AUTH_ALLOW_SIGNUP: {{ .Values.auth.allowSignup | quote }}
+  COOKIE_SECURE: {{ .Values.auth.cookieSecure | quote }}
+  CLUSTER_NAME: {{ .Values.clusterName | quote }}
+  {{- with .Values.auth.allowedOrigins }}
+  ALLOWED_ORIGINS: {{ join "," . | quote }}
+  {{- end }}
+  {{- with .Values.trustedProxyCidrs }}
+  TRUSTED_PROXY_CIDRS: {{ join "," . | quote }}
+  {{- end }}
+  {{- with .Values.oauth.redirectBase }}
+  OAUTH_REDIRECT_BASE: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.oauth.github.clientId }}
+  OAUTH_GITHUB_CLIENT_ID: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.oauth.google.clientId }}
+  OAUTH_GOOGLE_CLIENT_ID: {{ . | quote }}
   {{- end }}
   {{- if .Values.beyla.enabled }}
   BEYLA_ENABLED: "true"

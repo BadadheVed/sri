@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from typing import Literal
+
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -16,9 +19,31 @@ class Settings(BaseSettings):
     mcp_readonly_url: str
     mcp_readonly_token: str
 
+    # Optional: unset keeps runtime config off and ai/ on its environment.
+    # Authenticates GET {backend_callback_url}/internal/runtime-config, and is
+    # deliberately not diagnosis_callback_token.
+    runtime_config_token: str = ""
+
     llm_provider: str  # "anthropic" | "openai" | "openrouter" | "google" — see ai/llm.py
     llm_api_key: str
     llm_model: str
+
+    # "llm_first": the model investigates every incident and picks among the
+    # enabled actions, with the rule diagnosis only as a fallback if the model
+    # call fails. "rules_first": a matching rule (CrashLoopBackOff and
+    # ProbeFailure, both restart_pod) wins and the model is never asked. A
+    # misspelling fails at startup rather than silently changing behaviour.
+    diagnosis_strategy: Literal["llm_first", "rules_first"] = "llm_first"
+
+    # Hard cap on the tokens the model may write per call (every provider has
+    # its own parameter name for it; see ai/llm.py).
+    llm_max_output_tokens: int = Field(default=2048, ge=1)
+    # Tokens (input plus output, as the provider reports them) all
+    # investigations together may use per UTC day, counted in memory by this
+    # process only: it resets when the process restarts, and each replica
+    # counts for itself. Once reached, an incident a rule can answer is
+    # answered by the rule without asking the model. 0 = no budget.
+    diagnosis_daily_token_budget: int = Field(default=0, ge=0)
 
     langfuse_enabled: bool = False
     langfuse_host: str = ""

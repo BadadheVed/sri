@@ -22,7 +22,7 @@ type RestartPodInput struct {
 }
 
 type RestartPodOutput struct {
-	Status string `json:"status" jsonschema:"result of the restart, e.g. 'deleted'"`
+	Status string `json:"status" jsonschema:"result of the restart, e.g. 'evicted'"`
 }
 
 type ScaleDeploymentInput struct {
@@ -55,6 +55,29 @@ type RollbackDeploymentOutput struct {
 	DeploymentName string `json:"deployment_name"`
 }
 
+type RolloutRestartInput struct {
+	Namespace string `json:"namespace" jsonschema:"the pod's namespace"`
+	Name      string `json:"name" jsonschema:"the pod's own name — the owning Deployment is resolved automatically"`
+}
+type RolloutRestartOutput struct {
+	Status         string `json:"status"`
+	DeploymentName string `json:"deployment_name"`
+}
+
+type LoosenProbesInput struct {
+	Namespace           string `json:"namespace" jsonschema:"the pod's namespace"`
+	Name                string `json:"name" jsonschema:"the pod's own name — the owning Deployment is resolved automatically"`
+	Probe               string `json:"probe" jsonschema:"which probe to relax: liveness, readiness or startup"`
+	TimeoutSeconds      *int32 `json:"timeout_seconds,omitempty" jsonschema:"new timeoutSeconds, 1..30 (only ever raised)"`
+	FailureThreshold    *int32 `json:"failure_threshold,omitempty" jsonschema:"new failureThreshold, 1..10 (only ever raised)"`
+	InitialDelaySeconds *int32 `json:"initial_delay_seconds,omitempty" jsonschema:"new initialDelaySeconds, 0..300 (only ever raised)"`
+	PeriodSeconds       *int32 `json:"period_seconds,omitempty" jsonschema:"new periodSeconds, 1..60 (only ever raised)"`
+}
+type LoosenProbesOutput struct {
+	Status         string `json:"status"`
+	DeploymentName string `json:"deployment_name"`
+}
+
 func main() {
 	// settings.Load() fails fast (os.Exit) if MCP_EXECUTE_TOKEN or any
 	// other required var is missing — this process cannot reach
@@ -81,7 +104,7 @@ func main() {
 			return nil, RestartPodOutput{}, err
 		}
 		slog.Info("restart_pod executed", "namespace", input.Namespace, "name", input.Name)
-		return nil, RestartPodOutput{Status: "deleted"}, nil
+		return nil, RestartPodOutput{Status: "evicted"}, nil
 	}
 
 	scaleDeployment := func(ctx context.Context, req *mcp.CallToolRequest, input ScaleDeploymentInput) (*mcp.CallToolResult, ScaleDeploymentOutput, error) {
@@ -114,14 +137,45 @@ func main() {
 		return nil, RollbackDeploymentOutput{Status: "rolled_back", DeploymentName: deploymentName}, nil
 	}
 
+	rolloutRestart := func(ctx context.Context, req *mcp.CallToolRequest, input RolloutRestartInput) (*mcp.CallToolResult, RolloutRestartOutput, error) {
+		deploymentName, err := executor.RolloutRestart(ctx, input.Namespace, input.Name)
+		if err != nil {
+			slog.Error("rollout_restart failed", "namespace", input.Namespace, "name", input.Name, "error", err)
+			return nil, RolloutRestartOutput{}, err
+		}
+		slog.Info("rollout_restart executed", "namespace", input.Namespace, "deployment", deploymentName)
+		return nil, RolloutRestartOutput{Status: "restarted", DeploymentName: deploymentName}, nil
+	}
+
+	loosenProbes := func(ctx context.Context, req *mcp.CallToolRequest, input LoosenProbesInput) (*mcp.CallToolResult, LoosenProbesOutput, error) {
+		changes := map[string]int32{}
+		for key, v := range map[string]*int32{
+			"timeout_seconds": input.TimeoutSeconds, "failure_threshold": input.FailureThreshold,
+			"initial_delay_seconds": input.InitialDelaySeconds, "period_seconds": input.PeriodSeconds,
+		} {
+			if v != nil {
+				changes[key] = *v
+			}
+		}
+		deploymentName, err := executor.LoosenProbes(ctx, input.Namespace, input.Name, input.Probe, changes)
+		if err != nil {
+			slog.Error("loosen_probes failed", "namespace", input.Namespace, "name", input.Name, "probe", input.Probe, "error", err)
+			return nil, LoosenProbesOutput{}, err
+		}
+		slog.Info("loosen_probes executed", "namespace", input.Namespace, "deployment", deploymentName, "probe", input.Probe, "changes", changes)
+		return nil, LoosenProbesOutput{Status: "loosened", DeploymentName: deploymentName}, nil
+	}
+
 	server := mcp.NewServer(&mcp.Implementation{Name: "sre-execute", Version: "v1.0.0"}, nil)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "restart_pod",
-		Description: "Deletes a pod so its owning controller recreates it. Idempotent — safe to call on an already-gone pod.",
+		Description: "Evicts a pod through the Eviction API so its owning controller recreates it and PodDisruptionBudgets are honoured. Idempotent — safe to call on an already-gone pod. Refuses a pod with no controller or owned by a DaemonSet, and never deletes when a PodDisruptionBudget blocks the eviction.",
 	}, restartPod)
 	mcp.AddTool(server, &mcp.Tool{Name: "scale_deployment", Description: "Resolves the pod's owning Deployment and sets its replica count."}, scaleDeployment)
 	mcp.AddTool(server, &mcp.Tool{Name: "patch_resources", Description: "Bumps memory/CPU limits on every container of the pod's owning Deployment."}, patchResources)
 	mcp.AddTool(server, &mcp.Tool{Name: "rollback_deployment", Description: "Reverts the pod's owning Deployment to its immediately previous ReplicaSet revision."}, rollbackDeployment)
+	mcp.AddTool(server, &mcp.Tool{Name: "rollout_restart", Description: "Restarts every pod of the pod's owning Deployment by stamping kubectl.kubernetes.io/restartedAt on its pod template. Refuses a paused Deployment or one with fewer than 2 replicas."}, rolloutRestart)
+	mcp.AddTool(server, &mcp.Tool{Name: "loosen_probes", Description: "Raises timing fields (timeout_seconds, failure_threshold, initial_delay_seconds, period_seconds) of one probe (liveness, readiness or startup) on every container of the pod's owning Deployment that has it. Never lowers a value and never adds a probe; errors when nothing would change. Refuses a paused Deployment."}, loosenProbes)
 
 	handler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		return server

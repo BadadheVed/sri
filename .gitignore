@@ -49,3 +49,6 @@ dummy_app/
 
 # Local demo scripts
 demo/
+
+# deploy/up.sh runtime state (PIDs, logs, generated local secrets)
+deploy/.run/

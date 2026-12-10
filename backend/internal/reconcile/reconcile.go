@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"sre-platform/backend/internal/analyze"
 	"sre-platform/backend/internal/correlate"
 	"sre-platform/backend/internal/gate"
+	"sre-platform/backend/internal/policy"
 	"sre-platform/backend/internal/signal"
 	"sre-platform/backend/internal/slackapproval"
 	"sre-platform/backend/internal/store"
@@ -22,7 +24,7 @@ import (
 )
 
 // Remediator is satisfied by both execute.Executor (direct client-go calls)
-// and mcpexecute.Client (calls tools over MCP). The three Deployment-
+// and mcpexecute.Client (calls tools over MCP). The four Deployment-
 // targeting methods return the resolved Deployment name so
 // executeAndVerify can verify against it without re-resolving Pod->RS->
 // Deployment itself.
@@ -31,6 +33,8 @@ type Remediator interface {
 	ScaleDeployment(ctx context.Context, namespace, podName string, replicas int32) (deploymentName string, err error)
 	PatchResources(ctx context.Context, namespace, podName, memoryLimit, cpuLimit string) (deploymentName string, err error)
 	RollbackDeployment(ctx context.Context, namespace, podName string) (deploymentName string, err error)
+	RolloutRestart(ctx context.Context, namespace, podName string) (deploymentName string, err error)
+	LoosenProbes(ctx context.Context, namespace, podName, probe string, changes map[string]int32) (deploymentName string, err error)
 }
 
 // IncidentPublisher dispatches a newly-detected, not-yet-diagnosed incident
@@ -39,12 +43,25 @@ type IncidentPublisher interface {
 	PublishPendingIncident(ctx context.Context, incidentID string, incident correlate.Incident) error
 }
 
-// maxAutoRemediations caps how many times SAGE will auto-execute any
-// remediation action for the same underlying object (see
-// signal.Signal.GroupKey) before giving up and alerting a human instead. The
-// count is in-memory and resets on backend restart; that's an accepted
-// tradeoff for a v1 safety cap, not a persisted circuit breaker.
-const maxAutoRemediations = 5
+// defaultMaxAuto caps how many times SAGE will auto-execute any remediation
+// action for the same underlying object (see signal.Signal.GroupKey) before
+// giving up and alerting a human instead, when no runtime policy source is
+// set. With one, the cap comes from policy.Policy.MaxAuto. The count is
+// in-memory and resets on backend restart; that's an accepted tradeoff for a
+// v1 safety cap, not a persisted circuit breaker.
+const defaultMaxAuto = 5
+
+// staticPolicy is the policy used until SetPolicySource is called: the mode
+// New was given, the original fixed cap, and every remediation action
+// enabled, i.e. exactly how the reconciler behaved before policy could change
+// at runtime.
+type staticPolicy struct{ p policy.Policy }
+
+func (s staticPolicy) Snapshot() policy.Policy { return s.p }
+
+func newStaticPolicy(mode gate.Mode) staticPolicy {
+	return staticPolicy{p: policy.New(mode, defaultMaxAuto, policy.RemediationActions())}
+}
 
 // DispatchPublishRetries and DispatchPublishBackoff bound how hard
 // dispatchIncident retries a failed NATS publish before giving up and
@@ -54,6 +71,20 @@ var (
 	DispatchPublishRetries = 3
 	DispatchPublishBackoff = 150 * time.Millisecond
 )
+
+// ApprovalContextTTL is how long a posted approval request stays resumable.
+// An exported var, not a const, so tests can shrink it.
+var ApprovalContextTTL = 24 * time.Hour
+
+// pendingApproval is what ResumeAfterDecision needs to run an action once a
+// human approves it: neither the incident's signals nor the diagnosis can be
+// read back from store.Store.
+type pendingApproval struct {
+	incident   correlate.Incident
+	incidentID string
+	diagnosis  analyze.Diagnosis
+	createdAt  time.Time
+}
 
 type Reconciler struct {
 	mu              sync.Mutex
@@ -72,25 +103,58 @@ type Reconciler struct {
 	// retry can't run gate->execute->verify twice. Grows for the process
 	// lifetime — acceptable for v1, same tradeoff as the two maps above.
 	diagnosed map[string]bool
+	// approvals holds every posted approval request that is waiting for a
+	// human, keyed by action ID. In memory only, so, like awaiting, it is LOST
+	// ON BACKEND RESTART: an approval that arrives afterwards finds nothing
+	// here and ResumeAfterDecision says so rather than guessing (see
+	// approvalContextLost). Entries older than ApprovalContextTTL are dropped
+	// whenever the map is touched, which bounds it.
+	approvals map[string]pendingApproval
 
 	store             store.Store
 	restarter         Remediator
 	publisher         IncidentPublisher
 	slack             *slackapproval.Client
 	clientset         kubernetes.Interface
-	mode              gate.Mode
 	correlationWindow time.Duration
 	verifyTimeout     time.Duration
+
+	// policy is read once per OnDiagnosis; guarded by mu because
+	// SetPolicySource may be called after the reconciler is already receiving
+	// callbacks.
+	policy policy.Source
 }
 
 func New(s store.Store, restarter Remediator, publisher IncidentPublisher, slack *slackapproval.Client, clientset kubernetes.Interface, mode gate.Mode, correlationWindow, verifyTimeout time.Duration) *Reconciler {
 	return &Reconciler{
 		store: s, restarter: restarter, publisher: publisher, slack: slack, clientset: clientset,
-		mode: mode, correlationWindow: correlationWindow, verifyTimeout: verifyTimeout,
+		policy: newStaticPolicy(mode), correlationWindow: correlationWindow, verifyTimeout: verifyTimeout,
 		restartAttempts: make(map[string]int),
 		awaiting:        make(map[string]correlate.Incident),
 		diagnosed:       make(map[string]bool),
+		approvals:       make(map[string]pendingApproval),
 	}
+}
+
+// SetPolicySource makes mode, per-group cap and enabled actions follow src
+// from the next diagnosis on, replacing the constructor's static values. A nil
+// src is ignored: callers wire this once at startup, and silently dropping a
+// working policy for nothing would be worse than keeping it.
+func (r *Reconciler) SetPolicySource(src policy.Source) {
+	if src == nil {
+		return
+	}
+	r.mu.Lock()
+	r.policy = src
+	r.mu.Unlock()
+}
+
+// policySnapshot returns the current policy as one consistent copy.
+func (r *Reconciler) policySnapshot() policy.Policy {
+	r.mu.Lock()
+	src := r.policy
+	r.mu.Unlock()
+	return src.Snapshot()
 }
 
 // recordRemediationAttempt increments and returns the running
@@ -202,6 +266,10 @@ func (r *Reconciler) alertStrandedIncident(ctx context.Context, incidentID strin
 // synchronous analyzer used to trigger inline, now triggered by an HTTP
 // callback instead (see httpserver's diagnosis route).
 func (r *Reconciler) OnDiagnosis(ctx context.Context, incidentID string, diag analyze.Diagnosis) {
+	// One snapshot for the whole diagnosis, so a settings change mid-way can
+	// never give it one incident's mode with another's cap or permissions.
+	pol := r.policySnapshot()
+
 	r.mu.Lock()
 	if r.diagnosed[incidentID] {
 		r.mu.Unlock()
@@ -234,16 +302,24 @@ func (r *Reconciler) OnDiagnosis(ctx context.Context, incidentID string, diag an
 		return
 	}
 
+	// Checked before recordRemediationAttempt on purpose: an action the
+	// operator has switched off must not use up the group's attempt cap, or
+	// re-enabling it later would find the cap already spent.
+	if !pol.ActionEnabled(diag.RecommendedAction) {
+		r.rejectDisabledAction(ctx, incident, incidentID, &diag, "")
+		return
+	}
+
 	// diag.RecommendedAction is never analyze.ActionNone here — that case
 	// already returned above via handleNoActionDiagnosis — so the cap
 	// applies to every auto-remediation action, not just restart_pod.
 	attempts := r.recordRemediationAttempt(incident.GroupKey)
-	if attempts > maxAutoRemediations {
-		r.suppressRemediation(ctx, incident, incidentID, &diag, attempts)
+	if attempts > pol.MaxAuto {
+		r.suppressRemediation(ctx, incident, incidentID, &diag, attempts, pol.MaxAuto)
 		return
 	}
 
-	decision := gate.Evaluate(diag.RecommendedAction, r.mode)
+	decision := gate.Evaluate(diag.RecommendedAction, pol.Mode)
 	actionID, err := r.store.CreateRemediationAction(ctx, incidentID, diag.RecommendedAction, decision.RequiresApproval, decision.Reason)
 	if err != nil {
 		slog.Error("CreateRemediationAction failed", "incident_id", incidentID, "error", err)
@@ -261,11 +337,119 @@ func (r *Reconciler) OnDiagnosis(ctx context.Context, incidentID string, diag an
 			slog.Error("PostApproval failed", "incident_id", incidentID, "action_id", actionID, "error", err)
 		} else {
 			slog.Info("approval request posted to Slack", "incident_id", incidentID, "action_id", actionID, "slack_ts", ts)
+			r.parkApproval(actionID, pendingApproval{incident: incident, incidentID: incidentID, diagnosis: diag})
 		}
-		return // execution resumes from the Slack interaction handler in a later plan
+		return // execution resumes in ResumeAfterDecision, called by the Slack interaction handler
 	}
 
-	r.executeAndVerify(ctx, incident, incidentID, actionID, &diag)
+	r.executeAndVerify(ctx, incident, incidentID, actionID, "", &diag)
+}
+
+// parkApproval remembers p under actionID until a human decides, and drops
+// every entry older than ApprovalContextTTL.
+func (r *Reconciler) parkApproval(actionID string, p pendingApproval) {
+	now := time.Now()
+	p.createdAt = now
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pruneApprovalsLocked(now)
+	r.approvals[actionID] = p
+}
+
+// takeApproval removes and returns the entry for actionID. Load and delete are
+// one step under the lock, so of any number of concurrent or repeated
+// decisions for the same action exactly one gets the entry.
+func (r *Reconciler) takeApproval(actionID string) (pendingApproval, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pruneApprovalsLocked(time.Now())
+	p, ok := r.approvals[actionID]
+	delete(r.approvals, actionID)
+	return p, ok
+}
+
+func (r *Reconciler) pruneApprovalsLocked(now time.Time) {
+	for id, p := range r.approvals {
+		if now.Sub(p.createdAt) > ApprovalContextTTL {
+			delete(r.approvals, id)
+		}
+	}
+}
+
+// PendingApprovals reports how many approval requests are waiting for a human.
+func (r *Reconciler) PendingApprovals() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.approvals)
+}
+
+// ResumeAfterDecision continues a remediation that was waiting for a human, once
+// the Slack interaction handler has recorded decision ("approved" or "denied")
+// by decidedBy for actionID. It is safe to call more than once for the same
+// action (double click, Slack retry): only the first call finds the parked
+// request, so the action runs at most once.
+//
+// The auto cap is not counted again: OnDiagnosis counted this attempt when the
+// request was created.
+func (r *Reconciler) ResumeAfterDecision(ctx context.Context, actionID, decidedBy, decision string) {
+	p, ok := r.takeApproval(actionID)
+
+	// Anything but an explicit approval is a denial: fail closed.
+	if decision != "approved" {
+		slog.Info("approval denied, not executing", "incident_id", p.incidentID, "action_id", actionID, "decided_by", decidedBy)
+		if err := r.store.WriteAudit(ctx, p.incidentID, "approval_denied", map[string]any{
+			"action_id": actionID, "action": p.diagnosis.RecommendedAction, "decided_by": decidedBy,
+		}); err != nil {
+			slog.Error("WriteAudit failed", "incident_id", p.incidentID, "error", err)
+		}
+		return
+	}
+	if !ok {
+		r.approvalContextLost(ctx, actionID, decidedBy)
+		return
+	}
+
+	// The admin may have switched the action off since the request was posted.
+	// One snapshot decides; the safety floor is checked too, though nothing
+	// should have been parked for it.
+	action := p.diagnosis.RecommendedAction
+	if gate.IsInSafetyFloor(action) || !r.policySnapshot().ActionEnabled(action) {
+		r.rejectDisabledAction(ctx, p.incident, p.incidentID, &p.diagnosis, decidedBy)
+		return
+	}
+
+	slog.Info("approval received, executing", "incident_id", p.incidentID, "action_id", actionID, "action", action, "decided_by", decidedBy)
+	r.executeAndVerify(ctx, p.incident, p.incidentID, actionID, decidedBy, &p.diagnosis)
+}
+
+// approvalContextLost handles an approval for an action SAGE is no longer
+// holding: the backend restarted, the request expired, or an earlier decision
+// already handled it. It cannot tell which incident this was, so it runs
+// nothing and tells a human; guessing at an execution without the incident's
+// signals would mean acting without being able to verify the result.
+func (r *Reconciler) approvalContextLost(ctx context.Context, actionID, decidedBy string) {
+	slog.Warn("approval for an action with no pending context, not executing", "action_id", actionID, "decided_by", decidedBy)
+
+	// The incident is unknown, so the audit row has no incident (stored as NULL).
+	if err := r.store.WriteAudit(ctx, "", "approval_context_lost", map[string]any{
+		"action_id": actionID, "decided_by": decidedBy,
+		"reason": "no pending approval for this action: backend restarted, request expired or already handled",
+	}); err != nil {
+		slog.Error("WriteAudit failed", "action_id", actionID, "error", err)
+	}
+
+	ts, err := r.slack.PostNotification(ctx, slackapproval.NotificationRequest{
+		ActionID: actionID,
+		Action: "none — an approval for action " + actionID + " arrived, but SAGE no longer has the incident context " +
+			"(the backend restarted, the request expired, or it was already handled), so nothing was run; " +
+			"if the incident is still open it must be re-triggered",
+		Outcome: "approval_context_lost",
+	})
+	if err != nil {
+		slog.Error("PostNotification failed", "action_id", actionID, "error", err)
+	} else {
+		slog.Info("approval-context-lost alert posted to Slack", "action_id", actionID, "slack_ts", ts)
+	}
 }
 
 // handleOrphanedDiagnosis handles a diagnosis callback whose incident ID
@@ -331,18 +515,49 @@ func (r *Reconciler) handleNoActionDiagnosis(ctx context.Context, incident corre
 	}
 }
 
+// rejectDisabledAction handles a diagnosis whose recommended action the
+// operator has switched off in Settings: nothing executes and no action row
+// is created, but the audit trail and Slack say why. The caller has already
+// marked the incident as diagnosed, so a redelivered callback never reaches
+// here a second time. decidedBy is the approver when this is an approved
+// request found disabled by ResumeAfterDecision, "" for a fresh diagnosis.
+func (r *Reconciler) rejectDisabledAction(ctx context.Context, incident correlate.Incident, incidentID string, diagnosis *analyze.Diagnosis, decidedBy string) {
+	action := diagnosis.RecommendedAction
+	slog.Warn("recommended action is disabled in settings, not executing",
+		"incident_id", incidentID, "action", action, "namespace", incident.Namespace, "name", incident.Name)
+
+	detail := map[string]any{"action": action, "reason": "disabled_in_settings"}
+	if decidedBy != "" {
+		detail["decided_by"] = decidedBy
+	}
+	if err := r.store.WriteAudit(ctx, incidentID, "action_disabled", detail); err != nil {
+		slog.Error("WriteAudit failed", "incident_id", incidentID, "error", err)
+	}
+
+	ts, err := r.slack.PostNotification(ctx, slackapproval.NotificationRequest{
+		IncidentID: incidentID, ActionID: "",
+		FailureMode: diagnosis.FailureMode, Action: "none — " + action + " is disabled in Settings, manual intervention required",
+		Namespace: incident.Namespace, Name: incident.Name, Outcome: "action_disabled",
+	})
+	if err != nil {
+		slog.Error("PostNotification failed", "incident_id", incidentID, "error", err)
+	} else {
+		slog.Info("disabled-action alert posted to Slack", "incident_id", incidentID, "slack_ts", ts)
+	}
+}
+
 // suppressRemediation records that auto-remediation has given up on
-// incident's object after maxAutoRemediations attempts, and alerts a human
-// via Slack — an object that still needs remediating after 5 tries has a
-// permanent problem auto-remediation can't fix, and silently continuing
-// would just churn the cluster forever.
-func (r *Reconciler) suppressRemediation(ctx context.Context, incident correlate.Incident, incidentID string, diagnosis *analyze.Diagnosis, attempts int) {
+// incident's object after limit attempts, and alerts a human via Slack — an
+// object that still needs remediating after that many tries has a permanent
+// problem auto-remediation can't fix, and silently continuing would just
+// churn the cluster forever.
+func (r *Reconciler) suppressRemediation(ctx context.Context, incident correlate.Incident, incidentID string, diagnosis *analyze.Diagnosis, attempts, limit int) {
 	slog.Warn("remediation limit exceeded, suppressing further auto-remediation",
 		"incident_id", incidentID, "group_key", incident.GroupKey, "namespace", incident.Namespace, "name", incident.Name,
-		"attempts", attempts, "limit", maxAutoRemediations)
+		"attempts", attempts, "limit", limit)
 
 	if err := r.store.WriteAudit(ctx, incidentID, "remediation_suppressed", map[string]any{
-		"reason": "remediation_limit_exceeded", "group_key": incident.GroupKey, "attempts": attempts, "limit": maxAutoRemediations,
+		"reason": "remediation_limit_exceeded", "group_key": incident.GroupKey, "attempts": attempts, "limit": limit,
 	}); err != nil {
 		slog.Error("WriteAudit failed", "incident_id", incidentID, "error", err)
 	}
@@ -375,7 +590,10 @@ func (r *Reconciler) forgetObjectSignals(namespace, kind, name string) {
 	r.pending = remaining
 }
 
-func (r *Reconciler) executeAndVerify(ctx context.Context, incident correlate.Incident, incidentID, actionID string, diagnosis *analyze.Diagnosis) {
+// approvedBy is the person who approved the action on Slack, or "" when auto
+// mode ran it with no approval step; it only changes the wording of the Slack
+// notification afterwards.
+func (r *Reconciler) executeAndVerify(ctx context.Context, incident correlate.Incident, incidentID, actionID, approvedBy string, diagnosis *analyze.Diagnosis) {
 	deploymentName, err := r.execute(ctx, incident, diagnosis)
 	if err != nil {
 		slog.Error("remediation execution failed", "incident_id", incidentID, "action_id", actionID, "action", diagnosis.RecommendedAction, "namespace", incident.Namespace, "name", incident.Name, "error", err)
@@ -406,12 +624,12 @@ func (r *Reconciler) executeAndVerify(ctx context.Context, incident correlate.In
 	ts, err := r.slack.PostNotification(ctx, slackapproval.NotificationRequest{
 		IncidentID: incidentID, ActionID: actionID,
 		FailureMode: diagnosis.FailureMode, Action: FormatActionParams(diagnosis.RecommendedAction, diagnosis.ActionParams),
-		Namespace: incident.Namespace, Name: incident.Name, Outcome: outcome,
+		Namespace: incident.Namespace, Name: incident.Name, Outcome: outcome, ApprovedBy: approvedBy,
 	})
 	if err != nil {
 		slog.Error("PostNotification failed", "incident_id", incidentID, "action_id", actionID, "error", err)
 	} else {
-		slog.Info("auto-remediation notification posted to Slack", "incident_id", incidentID, "action_id", actionID, "slack_ts", ts)
+		slog.Info("remediation notification posted to Slack", "incident_id", incidentID, "action_id", actionID, "slack_ts", ts)
 	}
 }
 
@@ -444,6 +662,14 @@ func (r *Reconciler) execute(ctx context.Context, incident correlate.Incident, d
 		return r.restarter.PatchResources(ctx, incident.Namespace, incident.Name, memoryLimit, cpuLimit)
 	case analyze.ActionRollbackDeployment:
 		return r.restarter.RollbackDeployment(ctx, incident.Namespace, incident.Name)
+	case analyze.ActionRolloutRestart:
+		return r.restarter.RolloutRestart(ctx, incident.Namespace, incident.Name)
+	case analyze.ActionLoosenProbes:
+		probe, changes, err := loosenProbesParams(diagnosis.ActionParams)
+		if err != nil {
+			return "", fmt.Errorf("loosen_probes: %w", err)
+		}
+		return r.restarter.LoosenProbes(ctx, incident.Namespace, incident.Name, probe, changes)
 	default:
 		return "", fmt.Errorf("unrecognized recommended_action %q", diagnosis.RecommendedAction)
 	}
@@ -469,12 +695,46 @@ func intParam(params map[string]any, key string) (int, error) {
 	}
 }
 
+// loosenProbesParams extracts loosen_probes' action_params: the probe name and
+// every timing field that is present. A present field that is not a whole
+// number (or does not fit an int32) is an error, so a bad value rejects the
+// whole action instead of being dropped or truncated; the executor checks the
+// ranges.
+func loosenProbesParams(params map[string]any) (string, map[string]int32, error) {
+	probe, ok := params["probe"].(string)
+	if !ok || probe == "" {
+		return "", nil, fmt.Errorf("action_params[\"probe\"] missing or not a string (got %T)", params["probe"])
+	}
+	changes := map[string]int32{}
+	for _, key := range []string{"timeout_seconds", "failure_threshold", "initial_delay_seconds", "period_seconds"} {
+		raw, present := params[key]
+		if !present {
+			continue
+		}
+		if f, isFloat := raw.(float64); isFloat && (f != math.Trunc(f) || f < math.MinInt32 || f > math.MaxInt32) {
+			return "", nil, fmt.Errorf("action_params[%q] = %v is not a whole number in range", key, f)
+		}
+		n, err := intParam(params, key)
+		if err != nil {
+			return "", nil, err
+		}
+		if n < math.MinInt32 || n > math.MaxInt32 {
+			return "", nil, fmt.Errorf("action_params[%q] = %d is out of range", key, n)
+		}
+		changes[key] = int32(n)
+	}
+	if len(changes) == 0 {
+		return "", nil, fmt.Errorf("action_params has none of timeout_seconds, failure_threshold, initial_delay_seconds, period_seconds")
+	}
+	return probe, changes, nil
+}
+
 // FormatActionParams renders diagnosis.ActionParams as a short, human-
 // readable suffix for Slack messages — e.g. "scale_deployment
 // (replicas=3)" or "patch_resources (memory_limit=512Mi)" — so a human
 // approving or reading about a parameterized action can see what it
 // actually does, not just its name. Returns action unchanged when there
-// are no params (e.g. restart_pod, none, rollback_deployment).
+// are no params (e.g. restart_pod, none, rollback_deployment, rollout_restart).
 func FormatActionParams(action string, params map[string]any) string {
 	if len(params) == 0 {
 		return action
@@ -491,6 +751,9 @@ func FormatActionParams(action string, params map[string]any) string {
 	return fmt.Sprintf("%s (%s)", action, strings.Join(parts, ", "))
 }
 
+// verify checks the outcome, not the command: restart_pod by a ready pod with
+// the incident's labels, every Deployment-targeting action (rollout_restart
+// included) by the Deployment's rollout finishing.
 func (r *Reconciler) verify(ctx context.Context, incident correlate.Incident, diagnosis *analyze.Diagnosis, deploymentName string) (bool, error) {
 	if diagnosis.RecommendedAction == analyze.ActionRestartPod {
 		return verify.CheckPodHealthy(ctx, r.clientset, incident.Namespace, incident.Signals[0].Labels, r.verifyTimeout, time.Second)

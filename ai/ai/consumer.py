@@ -10,7 +10,9 @@ from ai.callback import post_diagnosis
 from ai.diagnose import diagnose
 from ai.models import PendingIncident
 from ai.prompts import PromptClient
+from ai.runtime_config import RuntimeResolver
 from ai.settings import Settings
+from ai.usage import UsageMeter
 
 logger = logging.getLogger("ai.consumer")
 
@@ -20,8 +22,12 @@ STREAM_NAME = "SAGE_INCIDENTS"
 PENDING_SUBJECT = "sage.incidents.pending"
 DURABLE_NAME = "ai-diagnosis-worker"
 
+# One counter for the whole process: the daily token budget is shared by every
+# incident this replica diagnoses (and is lost when the process restarts).
+_meter = UsageMeter()
 
-async def run(settings: Settings, model, tools, prompt_client: PromptClient | None) -> None:
+
+async def run(settings: Settings, model, tools, prompt_client: PromptClient | None, runtime: RuntimeResolver | None = None) -> None:
     """Durable JetStream consumer loop: pulls pending incidents published by
     backend/, diagnoses each, POSTs the result back, then acks. Runs
     forever — called once from __main__.py at process startup."""
@@ -47,10 +53,10 @@ async def run(settings: Settings, model, tools, prompt_client: PromptClient | No
         except TimeoutError:
             continue
         for msg in msgs:
-            await _process_message(msg, settings, model, tools, prompt_client)
+            await _process_message(msg, settings, model, tools, prompt_client, runtime)
 
 
-async def _process_message(msg, settings: Settings, model, tools, prompt_client: PromptClient | None) -> None:
+async def _process_message(msg, settings: Settings, model, tools, prompt_client: PromptClient | None, runtime: RuntimeResolver | None = None) -> None:
     """Handles one message, then acks on success. A retryable ModelError —
     the LLM provider itself failing transiently (rate limit, 5xx/overload,
     timeout, connection) — is logged as one concise line and the message is
@@ -61,7 +67,7 @@ async def _process_message(msg, settings: Settings, model, tools, prompt_client:
     module's existing crash-and-redeliver philosophy, preserved for
     failures that aren't just "the provider was briefly unavailable"."""
     try:
-        await handle_message(msg.data, settings, model, tools, prompt_client)
+        await handle_message(msg.data, settings, model, tools, prompt_client, runtime=runtime)
     except ModelError as e:
         logger.error("model call failed (retryable=%s): %s", e.is_retryable, e)
         if not e.is_retryable:
@@ -70,10 +76,20 @@ async def _process_message(msg, settings: Settings, model, tools, prompt_client:
     await msg.ack()
 
 
-async def handle_message(data: bytes, settings: Settings, model, tools, prompt_client: PromptClient | None) -> None:
+async def handle_message(data: bytes, settings: Settings, model, tools, prompt_client: PromptClient | None, runtime: RuntimeResolver | None = None) -> None:
+    # With runtime config on, the model, tools, prompt client and enabled
+    # actions for THIS incident come from the resolver (stored settings over
+    # env, tools filtered); it never raises, so a backend outage means the
+    # startup objects keep working and every known action stays recommendable.
+    enabled_actions = None
+    if runtime is not None:
+        model, tools, prompt_client, enabled_actions = await runtime.resolve()
     incident = PendingIncident.model_validate_json(data)
     logger.info("diagnosing incident %s (%s/%s)", incident.incident_id, incident.namespace, incident.name)
-    diagnosis = await diagnose(incident, model, tools, prompt_client)
+    diagnosis = await diagnose(
+        incident, model, tools, prompt_client, enabled_actions, strategy=settings.diagnosis_strategy,
+        meter=_meter, daily_token_budget=settings.diagnosis_daily_token_budget,
+    )
     logger.info(
         "diagnosis for %s: failure_mode=%s recommended_action=%s confidence=%s",
         incident.incident_id, diagnosis.failure_mode, diagnosis.recommended_action, diagnosis.confidence,

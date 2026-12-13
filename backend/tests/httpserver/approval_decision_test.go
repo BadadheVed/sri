@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,38 +35,47 @@ func signedApproveRequest(t *testing.T, secret, actionID string) *http.Request {
 	return req
 }
 
-// WithApprovalDecisionHandler hands every recorded Slack decision to the
-// reconciler; without it the route behaves as before (see the existing
-// interaction tests).
-func TestNewRouter_WithApprovalDecisionHandlerReceivesSlackDecisions(t *testing.T) {
-	slackClient := slackapproval.NewClient("xoxb-test", "#sre-approvals", "signing-secret", http.DefaultClient)
-	memStore := store.NewMemoryStore()
-	incidentID, _ := memStore.CreatePendingIncident(t.Context(), "default", "Pod", "web-1", time.Now(), time.Now())
-	actionID, _ := memStore.CreateRemediationAction(t.Context(), incidentID, "restart_pod", true, "manual_mode")
+type decisionCall struct{ actionID, decidedBy, decision string }
 
-	type call struct{ actionID, decidedBy, decision string }
-	calls := make(chan call, 1)
-	router := httpserver.NewRouter(slackClient, memStore, &fakeDiagnosisReceiver{}, testDiagnosisToken, httpserver.NewMetricsHub(), testMCPReadonlyToken, nil, "",
-		httpserver.WithApprovalDecisionHandler(func(_ context.Context, actionID, decidedBy, decision string) {
-			calls <- call{actionID, decidedBy, decision}
-		}))
+type fakeDecider struct {
+	mu    sync.Mutex
+	calls []decisionCall
+}
+
+func (f *fakeDecider) Decide(_ context.Context, actionID, decidedBy, decision, _ string) slackapproval.DecisionOutcome {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, decisionCall{actionID, decidedBy, decision})
+	return slackapproval.DecisionOutcome{Kind: slackapproval.OutcomeDecided, Decision: decision}
+}
+
+func (f *fakeDecider) recorded() []decisionCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]decisionCall(nil), f.calls...)
+}
+
+// WithApprovalDecider hands every Slack click to the reconciler's Decide.
+func TestNewRouter_WithApprovalDeciderReceivesSlackDecisions(t *testing.T) {
+	slackClient := slackapproval.NewClient("xoxb-test", "#sre-approvals", "signing-secret", http.DefaultClient)
+	d := &fakeDecider{}
+	router := httpserver.NewRouter(slackClient, store.NewMemoryStore(), &fakeDiagnosisReceiver{}, testDiagnosisToken, httpserver.NewMetricsHub(), testMCPReadonlyToken, nil, "",
+		httpserver.WithApprovalDecider(d))
 
 	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, signedApproveRequest(t, "signing-secret", actionID))
+	router.ServeHTTP(rec, signedApproveRequest(t, "signing-secret", "action-9"))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
-	select {
-	case got := <-calls:
-		if got != (call{actionID, "alice", "approved"}) {
-			t.Fatalf("handler got %+v, want the approved decision by alice for %s", got, actionID)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("the approval decision handler was never called")
+	if got := d.recorded(); len(got) != 1 || got[0] != (decisionCall{"action-9", "alice", "approved"}) {
+		t.Fatalf("decider got %+v, want the approved decision by alice for action-9", got)
 	}
 }
 
-func TestNewRouter_WithoutApprovalDecisionHandlerStillRecordsTheDecision(t *testing.T) {
+// With no decider nothing could record or run a decision, so the route says so
+// instead of answering 200 for a click it dropped. The old behaviour (record the
+// decision in the store and run nothing) is exactly the bug durable approvals fix.
+func TestNewRouter_WithoutApprovalDeciderRefusesSlackDecisions(t *testing.T) {
 	slackClient := slackapproval.NewClient("xoxb-test", "#sre-approvals", "signing-secret", http.DefaultClient)
 	memStore := store.NewMemoryStore()
 	incidentID, _ := memStore.CreatePendingIncident(t.Context(), "default", "Pod", "web-1", time.Now(), time.Now())
@@ -75,10 +85,10 @@ func TestNewRouter_WithoutApprovalDecisionHandlerStillRecordsTheDecision(t *test
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, signedApproveRequest(t, "signing-secret", actionID))
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d: %s", rec.Code, rec.Body.String())
 	}
-	if memStore.Actions[actionID].Status != "approved" {
-		t.Errorf("expected action status approved, got %q", memStore.Actions[actionID].Status)
+	if memStore.Actions[actionID].Status == "approved" {
+		t.Errorf("a click nobody can act on must not be recorded as a decision")
 	}
 }

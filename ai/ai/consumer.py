@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 
+import httpx
 import nats
 from langchain_core.exceptions import ModelError
 from nats.js.api import AckPolicy, ConsumerConfig
+from pydantic import ValidationError
 
 from ai.callback import post_diagnosis
 from ai.diagnose import diagnose
@@ -22,6 +25,20 @@ STREAM_NAME = "SAGE_INCIDENTS"
 PENDING_SUBJECT = "sage.incidents.pending"
 DURABLE_NAME = "ai-diagnosis-worker"
 
+# A message that keeps failing is delivered at most this many times, then
+# JetStream stops. nats-py applies the consumer config only when it CREATES the
+# durable: an existing consumer keeps its old settings (see helm NOTES.txt).
+MAX_DELIVER = 5
+
+# JetStream redelivers a message that is not acked within ack_wait. One message
+# can take an investigation plus the callback (verify + 70 s, see helm
+# CALLBACK_TIMEOUT_SECONDS), well past any fixed ack_wait that is still short
+# enough to recover a crashed replica. So ack_wait stays the recovery time after
+# a crash, and while a message is being handled it is renewed every
+# KEEPALIVE_SECONDS with in_progress().
+ACK_WAIT_SECONDS = 180
+KEEPALIVE_SECONDS = 30
+
 # One counter for the whole process: the daily token budget is shared by every
 # incident this replica diagnoses (and is lost when the process restarts).
 _meter = UsageMeter()
@@ -36,14 +53,12 @@ async def run(settings: Settings, model, tools, prompt_client: PromptClient | No
     sub = await js.pull_subscribe(
         PENDING_SUBJECT,
         durable=DURABLE_NAME,
-        # ack_wait (seconds — nats-py's ConsumerConfig.ack_wait is a float,
-        # not a timedelta) defaults to the NATS server's 30s if unset, but
-        # handle_message only acks after a full diagnose->investigate
-        # (up to several tool calls at up to queryTimeout=20s each) ->
-        # post_diagnosis round trip. 180s gives real headroom above the
-        # worst-case investigation latency so the same incident doesn't get
-        # redelivered and diagnosed/POSTed twice mid-investigation.
-        config=ConsumerConfig(ack_policy=AckPolicy.EXPLICIT, ack_wait=180),
+        # ack_wait (seconds: nats-py's ConsumerConfig.ack_wait is a float, not a
+        # timedelta) is how long JetStream waits before redelivering a message
+        # whose replica died. A live replica renews it every KEEPALIVE_SECONDS
+        # while it works (_process_message), so a slow investigation or callback
+        # is never redelivered and diagnosed twice.
+        config=ConsumerConfig(ack_policy=AckPolicy.EXPLICIT, ack_wait=ACK_WAIT_SECONDS, max_deliver=MAX_DELIVER),
     )
 
     logger.info("ai/ consumer started, subscribed to %s", PENDING_SUBJECT)
@@ -56,42 +71,121 @@ async def run(settings: Settings, model, tools, prompt_client: PromptClient | No
             await _process_message(msg, settings, model, tools, prompt_client, runtime)
 
 
-async def _process_message(msg, settings: Settings, model, tools, prompt_client: PromptClient | None, runtime: RuntimeResolver | None = None) -> None:
-    """Handles one message, then acks on success. A retryable ModelError —
-    the LLM provider itself failing transiently (rate limit, 5xx/overload,
-    timeout, connection) — is logged as one concise line and the message is
-    left unacked, so JetStream redelivers it after ack_wait without this
-    process ever crashing or printing a full traceback for an expected,
-    recoverable provider hiccup. Anything else (a non-retryable ModelError,
-    or a genuine bug) still propagates and crashes the process — this
-    module's existing crash-and-redeliver philosophy, preserved for
-    failures that aren't just "the provider was briefly unavailable"."""
+class InvalidMessageError(Exception):
+    """The message cannot be parsed into a PendingIncident, so no retry can
+    succeed. Kept apart from ValueError so a ValueError raised later, while
+    diagnosing, is never mistaken for a bad message and the incident thrown away."""
+
+
+def _describe_invalid(error: ValueError) -> str:
+    """One short line for the log: which fields failed and why, never the
+    message content (pydantic's own text quotes the input)."""
+    if isinstance(error, ValidationError):
+        problems = [
+            f"{'.'.join(str(part) for part in err['loc']) or 'message'}: {err['msg']}"
+            for err in error.errors(include_input=False, include_url=False)[:3]
+        ]
+        return "; ".join(problems) or "validation failed"
+    return type(error).__name__
+
+
+async def _keep_alive(msg, interval: float) -> None:
+    """Tells JetStream every interval seconds that msg is still being worked on,
+    which restarts its ack_wait. Runs until cancelled. A failed in_progress (say
+    the connection is reconnecting) is logged once and the loop goes on, because
+    losing a keep-alive must never fail the message being handled."""
+    warned = False
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await msg.in_progress()
+        except Exception as e:
+            if not warned:
+                warned = True
+                logger.warning(
+                    "could not send in_progress for a message still being handled (%s); "
+                    "it may be redelivered after ack_wait. Not logged again for this message",
+                    type(e).__name__,
+                )
+
+
+async def _handle_keeping_alive(msg, interval: float, *args, **kwargs) -> None:
+    """handle_message, with _keep_alive running beside it. The keep-alive task is
+    always cancelled and awaited here, however the handler ends."""
+    keep_alive = asyncio.create_task(_keep_alive(msg, interval))
     try:
-        await handle_message(msg.data, settings, model, tools, prompt_client, runtime=runtime)
+        await handle_message(msg.data, *args, **kwargs)
+    finally:
+        keep_alive.cancel()
+        # return_exceptions swallows the child's own CancelledError, but a
+        # cancellation of this task still propagates.
+        await asyncio.gather(keep_alive, return_exceptions=True)
+
+
+async def _process_message(
+    msg, settings: Settings, model, tools, prompt_client: PromptClient | None, runtime: RuntimeResolver | None = None,
+    *, keepalive_interval: float = KEEPALIVE_SECONDS,
+) -> None:
+    """Handles one message and never lets a failure end the consumer loop (an
+    exit here would also take the chat service down with it). What happens to
+    the message depends on whether trying again can help:
+
+    - success: ack. While the message is being handled, in_progress() is sent
+      every keepalive_interval seconds so ack_wait does not run out first.
+    - invalid message (it cannot be parsed): log one line and term() it, since a
+      poison message can never succeed and must not block the durable consumer
+      behind it.
+    - Diagnosis timeout, ModelError (retryable or not), httpx.HTTPError (the
+      callback timed out, could not connect or got a non-2xx answer), or any
+      other exception: log and leave it unacked. JetStream redelivers it after
+      ack_wait, up to MAX_DELIVER times. The backend ignores a duplicate
+      diagnosis, so a redelivery after a callback that did land is harmless.
+
+    asyncio.CancelledError is not an Exception subclass, so it still propagates."""
+    try:
+        await _handle_keeping_alive(msg, keepalive_interval, settings, model, tools, prompt_client, runtime=runtime)
+        await msg.ack()
+    except InvalidMessageError as e:
+        logger.error("dropping a message that cannot be parsed (it can never succeed): %s", e)
+        try:
+            await msg.term()
+        except Exception:
+            logger.exception("could not terminate the invalid message")
     except ModelError as e:
-        logger.error("model call failed (retryable=%s): %s", e.is_retryable, e)
-        if not e.is_retryable:
-            raise
-        return
-    await msg.ack()
+        logger.error("model call failed (retryable=%s), leaving the message for redelivery: %s", e.is_retryable, e)
+    except TimeoutError:
+        logger.warning("incident processing timed out, leaving the message for redelivery")
+    except httpx.HTTPError as e:
+        logger.error("HTTP call failed (%s: %s), leaving the message for redelivery", type(e).__name__, e)
+    except Exception:
+        logger.exception("unexpected error handling a message, leaving it for redelivery")
 
 
 async def handle_message(data: bytes, settings: Settings, model, tools, prompt_client: PromptClient | None, runtime: RuntimeResolver | None = None) -> None:
+    # Parse first: a message that can never succeed is dropped without a
+    # runtime-config round trip.
+    try:
+        incident = PendingIncident.model_validate_json(data)
+    except ValueError as e:  # pydantic's ValidationError is a ValueError
+        raise InvalidMessageError(_describe_invalid(e)) from e
     # With runtime config on, the model, tools, prompt client and enabled
     # actions for THIS incident come from the resolver (stored settings over
     # env, tools filtered); it never raises, so a backend outage means the
     # startup objects keep working and every known action stays recommendable.
+    logger.info("diagnosing incident %s (%s/%s)", incident.incident_id, incident.namespace, incident.name)
+    deadline = asyncio.get_running_loop().time() + settings.diagnosis_timeout_seconds
     enabled_actions = None
     if runtime is not None:
-        model, tools, prompt_client, enabled_actions = await runtime.resolve()
-    incident = PendingIncident.model_validate_json(data)
-    logger.info("diagnosing incident %s (%s/%s)", incident.incident_id, incident.namespace, incident.name)
+        async with asyncio.timeout_at(deadline):
+            model, tools, prompt_client, enabled_actions = await runtime.resolve()
     diagnosis = await diagnose(
         incident, model, tools, prompt_client, enabled_actions, strategy=settings.diagnosis_strategy,
-        meter=_meter, daily_token_budget=settings.diagnosis_daily_token_budget,
+        meter=_meter, daily_token_budget=settings.diagnosis_daily_token_budget, deadline=deadline,
     )
     logger.info(
         "diagnosis for %s: failure_mode=%s recommended_action=%s confidence=%s",
         incident.incident_id, diagnosis.failure_mode, diagnosis.recommended_action, diagnosis.confidence,
     )
+    if diagnosis.summary:
+        logger.info("diagnosis summary for %s: %s", incident.incident_id, diagnosis.summary)
     await post_diagnosis(settings, incident.incident_id, diagnosis)

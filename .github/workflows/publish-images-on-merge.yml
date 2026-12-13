@@ -16,11 +16,10 @@ permissions:
   packages: write       # push to ghcr.io with the workflow's own token
   pull-requests: write  # edit the merged PR's description
 
-# One publish at a time, in merge order. Never cancel one half way: a SHA tag
-# that exists for only some of the images would be worse than a late one.
+# Publish one commit at a time and hold pending runs in the queue.
 concurrency:
   group: publish-images
-  cancel-in-progress: false
+  queue: max
 
 env:
   REGISTRY: ghcr.io

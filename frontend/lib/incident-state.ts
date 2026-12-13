@@ -57,12 +57,15 @@ export interface IncidentDisplay {
   note: string | null;
 }
 
-const APPROVED_NOT_RUN_NOTE = "SAGE recorded the approval but does not run held fixes on its own yet.";
+const APPROVED_RUNNING_NOTE =
+  "Approved on Slack; SAGE is running the fix. If this stays here for more than a few minutes, the backend may have restarted before running it; check the audit log and trigger it again.";
 
 // The detail page can say more than the state does, because it has the actions
-// and approvals. "executing" also covers a fix that was approved and never ran:
-// Slack approval records the decision and nothing resumes the held fix. The
-// list row has no approvals, so only the detail page calls this.
+// and approvals. "executing" also covers a fix that was approved on Slack and has
+// not finished: the backend claims the approval, then runs and verifies the fix,
+// which takes seconds to minutes. Only if the backend died between the claim and
+// the run does it stay here, hence the hint to check the audit log. The list row
+// has no approvals, so only the detail page calls this.
 export function incidentDisplay(incident: IncidentDetail): IncidentDisplay {
   const plain: IncidentDisplay = { ...incidentStateInfo(incident.state), note: null };
   if (incident.state !== "executing") return plain;
@@ -75,7 +78,7 @@ export function incidentDisplay(incident: IncidentDetail): IncidentDisplay {
   const approvedId = latest.id;
   const approved = (incident.approvals ?? []).some((a) => a.action_id === approvedId && a.decision === "approved");
   if (!approved) return plain;
-  return { label: "Approved, not run", tone: "warn", note: APPROVED_NOT_RUN_NOTE };
+  return { label: "Approved, running", tone: "info", note: APPROVED_RUNNING_NOTE };
 }
 
 // "14 s", "3 min 10 s", "1 h 5 min", "1 d 1 h". The two largest units are
@@ -142,14 +145,34 @@ export function formatClockTime(iso: string): string {
   return Number.isNaN(then) ? DASH : new Date(then).toISOString().slice(11, 19);
 }
 
-const EVENT_NAMES: Record<string, string> = {
+// Audit event types that have a hand-written label. Any other name falls back
+// to its words ("approval_denied" reads "Approval denied"); a drift test lists
+// the ones the backend writes that rely on that on purpose.
+export const EVENT_NAMES: Record<string, string> = {
   remediation_verified: "Verified",
+  action_not_applicable: "Refused: this fix does not fit this incident, nothing was run",
+  approval_granted: "Approval granted on Slack",
+  approval_choice_rejected: "Approve click refused: no valid pull secret was picked, nothing was run",
+  approval_no_choices: "No pull secret to offer, so nothing was asked or run",
+  failed_pod_evidence: "Read the pod's status and saved it to the audit log",
   action_disabled: "Blocked: action disabled in Settings",
   remediation_suppressed: "Suppressed: automatic fix limit reached",
   diagnosis_no_action: "Diagnosis recommended no action",
   dispatch_failed: "Could not dispatch for diagnosis",
   diagnosis_orphaned: "Diagnosis arrived after a restart",
 };
+
+// What an action's outcome means, for the values the backend writes that are
+// not obvious on their own. Any other value (resolved, unresolved) is shown as is.
+export const OUTCOME_NAMES: Record<string, string> = {
+  contained: "Contained, not fixed",
+  not_executed: "Not executed: SAGE stopped before or while running it; check the cluster",
+  unverified: "Could not be confirmed: it may or may not have run",
+};
+
+export function humaniseOutcome(outcome: string): string {
+  return OUTCOME_NAMES[outcome] ?? outcome;
+}
 
 export function humaniseEventName(eventType: string): string {
   return EVENT_NAMES[eventType] ?? (humanise(eventType) || "Event");

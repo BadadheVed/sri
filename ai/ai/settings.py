@@ -28,6 +28,16 @@ class Settings(BaseSettings):
     # deliberately not diagnosis_callback_token.
     runtime_config_token: str = ""
 
+    # Wall-clock budget for resolving settings and diagnosing one incident.
+    # The callback has its own budget because the backend may verify a fix.
+    diagnosis_timeout_seconds: float = Field(default=300.0, gt=0, allow_inf_nan=False)
+
+    # How long ai/ waits for backend/'s answer to the diagnosis callback. The
+    # backend answers only after it has executed the fix and verified it, and
+    # verify waits up to VERIFY_TIMEOUT_SECONDS (default 60), so this must stay
+    # above that. If you raise VERIFY_TIMEOUT_SECONDS, raise this with it.
+    callback_timeout_seconds: float = Field(default=130.0, gt=0)
+
     llm_provider: str  # "anthropic" | "openai" | "openrouter" | "google" — see ai/llm.py
     llm_api_key: str
     llm_model: str

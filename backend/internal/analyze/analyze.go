@@ -10,4 +10,33 @@ type Diagnosis struct {
 	RecommendedAction string
 	Confidence        float64
 	ActionParams      map[string]any
+	// Summary is the rule's plain-language explanation (for example why a pod
+	// was evicted), capped at MaxSummaryRunes; "" when ai/ sent none.
+	Summary string
+}
+
+// MaxSummaryRunes caps Diagnosis.Summary.
+const MaxSummaryRunes = 500
+
+// FailureModePodEvicted is the failure mode of a pod the kubelet evicted
+// (k8swatch maps the "Evicted" event reason to it).
+const FailureModePodEvicted = "PodEvicted"
+
+// IsQuietNoAction reports whether a "none" diagnosis for failureMode is the
+// expected rule answer rather than ai/ failing to find a fix, so reconcile
+// audits it without posting to Slack. It mirrors ai/ai/diagnose.py
+// RULE_ONLY_MODES: keep the two lists in step.
+func IsQuietNoAction(failureMode string) bool {
+	for _, m := range QuietNoActionModes() {
+		if failureMode == m {
+			return true
+		}
+	}
+	return false
+}
+
+// QuietNoActionModes lists the failure modes IsQuietNoAction accepts. A test
+// pins it to ai/ai/diagnose.py RULE_ONLY_MODES.
+func QuietNoActionModes() []string {
+	return []string{FailureModePodEvicted}
 }

@@ -14,6 +14,15 @@ type SectionName = 'llm' | 'slack' | 'langfuse'
 
 const SECRET_RULE = 'Enter a value of 8 to 512 characters with no spaces.'
 
+// A saved key belongs to the provider (or host) it was entered for, so the server
+// removes it when only that changes. Without a key for the new provider the AI
+// service ignores the stored language model setting (provider and model), so say so.
+const PROVIDER_HINT =
+  'Changing the provider removes the saved API key, because it belongs to the old provider. Enter a key for the new one. Until you save one, the AI service keeps using the provider it was installed with.'
+
+const HOST_HINT =
+  'Use an https:// URL. Changing the host removes the saved secret key, because it belongs to the old host. Enter a key for the new one.'
+
 const PROVIDERS = [
   { value: 'anthropic', label: 'Anthropic' },
   { value: 'openai', label: 'OpenAI' },
@@ -57,7 +66,7 @@ const SECTIONS: SectionDef[] = [
     title: 'Language model',
     saveLabel: 'Save language model',
     fields: [
-      { kind: 'select', key: 'provider', label: 'Provider' },
+      { kind: 'select', key: 'provider', label: 'Provider', hint: PROVIDER_HINT },
       { kind: 'text', key: 'model', label: 'Model', check: checkModel },
       { kind: 'secret', key: 'key', label: 'API key', check: checkSecret },
     ],
@@ -77,7 +86,7 @@ const SECTIONS: SectionDef[] = [
     title: 'Langfuse',
     saveLabel: 'Save Langfuse',
     fields: [
-      { kind: 'text', key: 'host', label: 'Host', hint: 'Use an https:// URL.', check: checkHost },
+      { kind: 'text', key: 'host', label: 'Host', hint: HOST_HINT, check: checkHost },
       { kind: 'text', key: 'public_key', label: 'Public key' },
       { kind: 'secret', key: 'secret_key', label: 'Secret key', check: checkSecret },
     ],

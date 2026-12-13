@@ -84,6 +84,22 @@ cluster-scoped prerequisite):
      --set langfuseSecretKey=<your-secret-key>
    ```
 
+## Incident consumer delivery limit
+
+`ai/` pulls pending incidents from the `SAGE_INCIDENTS` JetStream stream through
+the durable consumer `ai-diagnosis-worker`, and a message that keeps failing is
+delivered at most 5 times (`max_deliver`; an invalid message is dropped at once).
+`ai/` sets this only when it creates the consumer, so an install that already has
+it keeps its old settings. To apply the limit, run `nats consumer rm SAGE_INCIDENTS
+ai-diagnosis-worker` once and restart the `ai` pod. The new consumer starts from the
+oldest message still stored in the stream, so `ai/` diagnoses those incidents again;
+the backend ignores the duplicates, but the model calls cost tokens.
+
+`ai/` also gives the diagnosis callback `CALLBACK_TIMEOUT_SECONDS` to get its
+answer, because the backend replies only after the fix has run and been verified
+(`timeouts.verifySeconds`, default 60). The chart sets it to `timeouts.verifySeconds`
+plus 70 (130 by default), so raising the verify wait raises it too.
+
 ## Beyla (live cluster topology)
 
 Optional, off by default (`beyla.enabled=false`). When enabled the chart
@@ -131,6 +147,7 @@ backend side. All are optional and secure by default (see `values.yaml`):
 | `settingsEncryptionKey` | `SETTINGS_ENCRYPTION_KEY` (secret) | Enables saving credentials from the Settings page. |
 | `runtimeConfigToken` | `RUNTIME_CONFIG_TOKEN` (secret) | Lets `ai/` read stored LLM settings from the backend. |
 | `clusterName` | `CLUSTER_NAME` | Name of the in-cluster row. |
+| `approvalTtl` | `APPROVAL_TTL` | How long a Slack approval stays decidable (Go duration, 1m to 168h, default 24h). Approvals are stored in Postgres and survive a restart. |
 | `trustedProxyCidrs` | `TRUSTED_PROXY_CIDRS` | Proxies whose `X-Forwarded-For` is trusted for rate limiting. |
 | `oauth.*` | `OAUTH_*` | GitHub/Google sign-in; callback is `<redirectBase>/api/auth/oauth/<provider>/callback`. |
 

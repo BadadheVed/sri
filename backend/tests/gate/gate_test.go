@@ -81,16 +81,18 @@ func TestEvaluate_EveryCatalogActionIsOffTheFloorAndAutoEligibleUnlessApprovalOn
 
 // An approval-only action asks a human in every mode, including a garbage one,
 // and says why. It is deliberately not on the safety floor: an approved one
-// must still run (see reconcile's ResumeAfterDecision).
+// must still run (see reconcile's Decide).
 func TestEvaluate_ApprovalOnlyActionAlwaysAsks(t *testing.T) {
-	for _, mode := range []gate.Mode{gate.ModeAuto, gate.ModeManual, "Manual", ""} {
-		d := gate.Evaluate("loosen_probes", mode)
-		if !d.RequiresApproval || d.Reason != "approval_only" {
-			t.Errorf("loosen_probes in mode %q = %+v, want RequiresApproval with reason approval_only", mode, d)
+	for _, action := range []string{"loosen_probes", "suspend_cronjob", "set_image_pull_secret"} {
+		for _, mode := range []gate.Mode{gate.ModeAuto, gate.ModeManual, "Manual", ""} {
+			d := gate.Evaluate(action, mode)
+			if !d.RequiresApproval || d.Reason != "approval_only" {
+				t.Errorf("%s in mode %q = %+v, want RequiresApproval with reason approval_only", action, mode, d)
+			}
 		}
-	}
-	if gate.IsInSafetyFloor("loosen_probes") {
-		t.Error("loosen_probes must not be on the safety floor")
+		if gate.IsInSafetyFloor(action) {
+			t.Errorf("%s must not be on the safety floor", action)
+		}
 	}
 }
 

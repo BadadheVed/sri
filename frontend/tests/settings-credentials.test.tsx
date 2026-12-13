@@ -83,6 +83,25 @@ describe('layout', () => {
     ])
   })
 
+  test('the provider field says changing it removes the saved key', () => {
+    setup()
+    const select = section('Language model').getByRole('combobox', { name: 'Provider' })
+    const sentence =
+      'Changing the provider removes the saved API key, because it belongs to the old provider. Enter a key for the new one. Until you save one, the AI service keeps using the provider it was installed with.'
+    expect(section('Language model').getByText(sentence)).toBeInTheDocument()
+    // Read out with the field, not left as loose text beside it.
+    expect(select).toHaveAccessibleDescription(sentence)
+  })
+
+  test('the host field says changing it removes the saved secret key', () => {
+    setup()
+    const host = section('Langfuse').getByRole('textbox', { name: 'Host' })
+    const sentence =
+      'Use an https:// URL. Changing the host removes the saved secret key, because it belongs to the old host. Enter a key for the new one.'
+    expect(section('Langfuse').getByText(sentence)).toBeInTheDocument()
+    expect(host).toHaveAccessibleDescription(sentence)
+  })
+
   test('shows the plain fields with their stored values', async () => {
     const user = setup()
     expect(section('Language model').getByRole('textbox', { name: 'Model' })).toHaveValue('claude-sonnet-4-5')

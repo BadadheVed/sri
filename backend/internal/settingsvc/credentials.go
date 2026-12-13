@@ -291,26 +291,57 @@ func (s *Service) applyCredentials(ctx context.Context, actor string, in Credent
 	setText("langfuse.host", &next.LangfuseHost, in.Langfuse.Host)
 	setText("langfuse.public_key", &next.LangfusePublicKey, in.Langfuse.PublicKey)
 
+	// A secret belongs to the place it was entered for. ai/ applies the stored
+	// overlay whenever a secret is stored, so moving the provider (or the
+	// Langfuse host) and leaving the old secret would send it to the new place.
+	// Such a secret is cleared unless this update brings a new one. A destination
+	// moves whenever its value after this update differs from the stored one,
+	// the empty value included: "" means the environment's destination, and a
+	// secret saved while none was stored was entered for that one. So stored-empty
+	// to a value, and a value back to "", both move it. An update that repeats the
+	// stored value, or leaves the field out, does not.
+	movedBy := map[string]string{} // secret field -> the setting whose change clears it
+	if next.LLMProvider != cur.LLMProvider {
+		movedBy["llm.key"] = "llm.provider"
+	}
+	if next.LangfuseHost != cur.LangfuseHost {
+		movedBy["langfuse.secret_key"] = "langfuse.host"
+	}
+
 	var undo undoLog
 	if next != cur {
 		if err := s.putSetting(ctx, &undo, keyCredentialsPublic, next, actor); err != nil {
 			return nil, undo.fail(ctx, "credentials update", err)
 		}
 	}
+	autoCleared := map[string]string{} // secret field -> setting, for the audit entry
 	for _, f := range secretFields(in) {
+		cause, moved := movedBy[f.field]
+		auto := moved && !f.update.Set && !f.update.Clear
+		if auto {
+			f.update = SecretUpdate{Clear: true}
+		}
 		did, err := s.applySecret(ctx, &undo, actor, f)
 		if err != nil {
 			return nil, undo.fail(ctx, "credentials update", err)
 		}
 		if did {
 			changed = append(changed, f.field)
+			if auto {
+				autoCleared[f.field] = cause
+			}
 		}
 	}
 	if len(changed) == 0 {
 		return nil, nil
 	}
 	sort.Strings(changed)
-	if err := s.commit(ctx, undo, actor, "settings_credentials_updated", map[string]any{"fields": changed}); err != nil {
+	detail := map[string]any{"fields": changed}
+	if len(autoCleared) > 0 {
+		// Names only: which saved secret went, and which setting's change took it.
+		detail["cleared_because_changed"] = autoCleared
+	}
+	if err := s.commit(ctx, undo, actor, "settings_credentials_updated", detail); err != nil {
 		return nil, err
 	}
 

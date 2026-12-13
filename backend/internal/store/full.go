@@ -9,6 +9,7 @@ type Full interface {
 	ClusterStore
 	SettingsStore
 	IncidentReader
+	ApprovalStore
 }
 
 var (

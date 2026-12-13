@@ -3,6 +3,7 @@ package reconcile
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -16,6 +17,8 @@ import (
 	"sre-platform/backend/internal/analyze"
 	"sre-platform/backend/internal/correlate"
 	"sre-platform/backend/internal/gate"
+	"sre-platform/backend/internal/k8sresolve"
+	"sre-platform/backend/internal/mcpexecute"
 	"sre-platform/backend/internal/policy"
 	"sre-platform/backend/internal/signal"
 	"sre-platform/backend/internal/slackapproval"
@@ -35,6 +38,16 @@ type Remediator interface {
 	RollbackDeployment(ctx context.Context, namespace, podName string) (deploymentName string, err error)
 	RolloutRestart(ctx context.Context, namespace, podName string) (deploymentName string, err error)
 	LoosenProbes(ctx context.Context, namespace, podName, probe string, changes map[string]int32) (deploymentName string, err error)
+	// SuspendCronJob takes the failed Job's name and returns the name of the
+	// CronJob it suspended (or found already suspended).
+	SuspendCronJob(ctx context.Context, namespace, jobName string) (cronJobName string, err error)
+	// SetImagePullSecret adds secretName (picked by the approver in Slack) to
+	// the Deployment's pod template imagePullSecrets.
+	SetImagePullSecret(ctx context.Context, namespace, deployment, secretName string) error
+	// CleanupFailedPod removes one dead (Failed, controller-owned) pod through the
+	// Eviction API (UID precondition, no delete verb); a pod
+	// already gone is success.
+	CleanupFailedPod(ctx context.Context, namespace, podName string) error
 }
 
 // IncidentPublisher dispatches a newly-detected, not-yet-diagnosed incident
@@ -72,19 +85,9 @@ var (
 	DispatchPublishBackoff = 150 * time.Millisecond
 )
 
-// ApprovalContextTTL is how long a posted approval request stays resumable.
-// An exported var, not a const, so tests can shrink it.
-var ApprovalContextTTL = 24 * time.Hour
-
-// pendingApproval is what ResumeAfterDecision needs to run an action once a
-// human approves it: neither the incident's signals nor the diagnosis can be
-// read back from store.Store.
-type pendingApproval struct {
-	incident   correlate.Incident
-	incidentID string
-	diagnosis  analyze.Diagnosis
-	createdAt  time.Time
-}
+// defaultApprovalTTL is how long a posted approval request stays decidable
+// unless SetApprovalTTL says otherwise (APPROVAL_TTL / Helm approvalTtl).
+const defaultApprovalTTL = 24 * time.Hour
 
 type Reconciler struct {
 	mu              sync.Mutex
@@ -103,15 +106,19 @@ type Reconciler struct {
 	// retry can't run gate->execute->verify twice. Grows for the process
 	// lifetime — acceptable for v1, same tradeoff as the two maps above.
 	diagnosed map[string]bool
-	// approvals holds every posted approval request that is waiting for a
-	// human, keyed by action ID. In memory only, so, like awaiting, it is LOST
-	// ON BACKEND RESTART: an approval that arrives afterwards finds nothing
-	// here and ResumeAfterDecision says so rather than guessing (see
-	// approvalContextLost). Entries older than ApprovalContextTTL are dropped
-	// whenever the map is touched, which bounds it.
-	approvals map[string]pendingApproval
+	// jobFailedSeen is when an incident for a JobFailed group was last created,
+	// bounded and pruned by noteJobFailed; jobFailedWindow is how long it
+	// suppresses the group's next JobFailed signal (0 = off). Both guarded by mu.
+	jobFailedSeen   map[string]time.Time
+	jobFailedWindow time.Duration
 
-	store             store.Store
+	store store.Store
+	// approvals keeps posted approval requests durably (nil when the store has
+	// no store.ApprovalStore, in which case actions that need approval fail
+	// closed, see rejectApprovalUnavailable). approvalTTL is guarded by mu.
+	approvals         store.ApprovalStore
+	approvalTTL       time.Duration
+	bg                sync.WaitGroup // remediations started by Decide, see Wait
 	restarter         Remediator
 	publisher         IncidentPublisher
 	slack             *slackapproval.Client
@@ -126,14 +133,21 @@ type Reconciler struct {
 }
 
 func New(s store.Store, restarter Remediator, publisher IncidentPublisher, slack *slackapproval.Client, clientset kubernetes.Interface, mode gate.Mode, correlationWindow, verifyTimeout time.Duration) *Reconciler {
-	return &Reconciler{
+	r := &Reconciler{
 		store: s, restarter: restarter, publisher: publisher, slack: slack, clientset: clientset,
 		policy: newStaticPolicy(mode), correlationWindow: correlationWindow, verifyTimeout: verifyTimeout,
+		approvalTTL:     defaultApprovalTTL,
 		restartAttempts: make(map[string]int),
 		awaiting:        make(map[string]correlate.Incident),
 		diagnosed:       make(map[string]bool),
-		approvals:       make(map[string]pendingApproval),
+		jobFailedSeen:   make(map[string]time.Time),
+		jobFailedWindow: DefaultJobFailedDedupeWindow,
 	}
+	// A store that cannot keep approvals leaves r.approvals nil: see OnDiagnosis.
+	if as, ok := s.(store.ApprovalStore); ok {
+		r.approvals = as
+	}
+	return r
 }
 
 // SetPolicySource makes mode, per-group cap and enabled actions follow src
@@ -176,6 +190,9 @@ func (r *Reconciler) recordRemediationAttempt(groupKey string) int {
 // genuinely new failure for the same object produces a fresh signal, which
 // starts a new incident from scratch — the correct behavior.
 func (r *Reconciler) OnSignal(ctx context.Context, s signal.Signal) {
+	if r.dropJobFailed(ctx, s) {
+		return
+	}
 	r.mu.Lock()
 	r.pending = append(r.pending, s)
 	pendingCopy := append([]signal.Signal{}, r.pending...)
@@ -183,6 +200,7 @@ func (r *Reconciler) OnSignal(ctx context.Context, s signal.Signal) {
 
 	for _, incident := range correlate.Correlate(pendingCopy, r.correlationWindow) {
 		if r.dispatchIncident(ctx, incident) {
+			r.noteJobFailed(incident)
 			r.forgetObjectSignals(incident.Namespace, incident.Kind, incident.Name)
 		}
 	}
@@ -302,11 +320,31 @@ func (r *Reconciler) OnDiagnosis(ctx context.Context, incidentID string, diag an
 		return
 	}
 
+	// A Pod or Deployment action for a Job incident (or suspend_cronjob for
+	// anything but a Job) would act on the wrong object, so it is refused before
+	// the gate, before any action row and before the attempt cap.
+	if !analyze.AppliesToKind(diag.RecommendedAction, incident.Kind) {
+		r.rejectNotApplicable(ctx, incident, incidentID, &diag, "")
+		return
+	}
+	// An evicted pod is decided by a rule: only cleanup_failed_pod (or none)
+	// may come from it, and cleanup_failed_pod fits nothing else.
+	if reason := evictedMismatch(incident, &diag); reason != "" {
+		r.rejectNotApplicable(ctx, incident, incidentID, &diag, reason)
+		return
+	}
+	// set_image_pull_secret only fits an image pull that failed on registry
+	// authentication; for any other cause a pull secret changes nothing.
+	if analyze.NeedsPullCauseAuth(diag.RecommendedAction) && !hasPullCauseAuth(incident) {
+		r.rejectNotApplicable(ctx, incident, incidentID, &diag, notAuthPullReason)
+		return
+	}
+
 	// Checked before recordRemediationAttempt on purpose: an action the
 	// operator has switched off must not use up the group's attempt cap, or
 	// re-enabling it later would find the cap already spent.
 	if !pol.ActionEnabled(diag.RecommendedAction) {
-		r.rejectDisabledAction(ctx, incident, incidentID, &diag, "")
+		r.rejectDisabledAction(ctx, incident, incidentID, "", &diag, "")
 		return
 	}
 
@@ -316,6 +354,23 @@ func (r *Reconciler) OnDiagnosis(ctx context.Context, incidentID string, diag an
 	// does not use up the cap either.
 	if err := validateActionParams(&diag); err != nil {
 		r.rejectInvalidParams(ctx, incident, incidentID, &diag, err)
+		return
+	}
+
+	// set_image_pull_secret patches a Deployment, so a pod no Deployment manages
+	// (bare, StatefulSet, DaemonSet, Job) is refused here, before the attempt
+	// cap and before any action row. Only the structural answer refuses: a
+	// failed API call falls through to requestApproval's lookup_failed path.
+	if analyze.ActionSetImagePullSecret == diag.RecommendedAction && r.notDeploymentManaged(ctx, incident) {
+		r.rejectNotApplicable(ctx, incident, incidentID, &diag, notDeploymentReason)
+		return
+	}
+
+	// cleanup_failed_pod is hygiene, not a remediation attempt: it never asks a
+	// human and is exempt from the per-group cap (evicted pods of one
+	// ReplicaSet share a group key), so it is handled apart from here on.
+	if diag.RecommendedAction == analyze.ActionCleanupFailedPod {
+		r.onCleanupDiagnosis(ctx, incident, incidentID, pol, &diag)
 		return
 	}
 
@@ -329,6 +384,10 @@ func (r *Reconciler) OnDiagnosis(ctx context.Context, incidentID string, diag an
 	}
 
 	decision := gate.Evaluate(diag.RecommendedAction, pol.Mode)
+	if decision.RequiresApproval && r.approvals == nil {
+		r.rejectApprovalUnavailable(ctx, incident, incidentID, &diag)
+		return
+	}
 	actionID, err := r.store.CreateRemediationAction(ctx, incidentID, diag.RecommendedAction, decision.RequiresApproval, decision.Reason)
 	if err != nil {
 		slog.Error("CreateRemediationAction failed", "incident_id", incidentID, "error", err)
@@ -337,128 +396,11 @@ func (r *Reconciler) OnDiagnosis(ctx context.Context, incidentID string, diag an
 	slog.Info("gate decision", "incident_id", incidentID, "action_id", actionID, "action", diag.RecommendedAction, "requires_approval", decision.RequiresApproval, "reason", decision.Reason)
 
 	if decision.RequiresApproval {
-		ts, err := r.slack.PostApproval(ctx, slackapproval.ApprovalRequest{
-			IncidentID: incidentID, ActionID: actionID,
-			FailureMode: diag.FailureMode, Action: FormatActionParams(diag.RecommendedAction, diag.ActionParams),
-			Namespace: incident.Namespace, Name: incident.Name,
-		})
-		if err != nil {
-			slog.Error("PostApproval failed", "incident_id", incidentID, "action_id", actionID, "error", err)
-		} else {
-			slog.Info("approval request posted to Slack", "incident_id", incidentID, "action_id", actionID, "slack_ts", ts)
-			r.parkApproval(actionID, pendingApproval{incident: incident, incidentID: incidentID, diagnosis: diag})
-		}
-		return // execution resumes in ResumeAfterDecision, called by the Slack interaction handler
+		r.requestApproval(ctx, incident, incidentID, actionID, &diag)
+		return // execution resumes in Decide, called by the Slack interaction handler
 	}
 
-	r.executeAndVerify(ctx, incident, incidentID, actionID, "", &diag)
-}
-
-// parkApproval remembers p under actionID until a human decides, and drops
-// every entry older than ApprovalContextTTL.
-func (r *Reconciler) parkApproval(actionID string, p pendingApproval) {
-	now := time.Now()
-	p.createdAt = now
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.pruneApprovalsLocked(now)
-	r.approvals[actionID] = p
-}
-
-// takeApproval removes and returns the entry for actionID. Load and delete are
-// one step under the lock, so of any number of concurrent or repeated
-// decisions for the same action exactly one gets the entry.
-func (r *Reconciler) takeApproval(actionID string) (pendingApproval, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.pruneApprovalsLocked(time.Now())
-	p, ok := r.approvals[actionID]
-	delete(r.approvals, actionID)
-	return p, ok
-}
-
-func (r *Reconciler) pruneApprovalsLocked(now time.Time) {
-	for id, p := range r.approvals {
-		if now.Sub(p.createdAt) > ApprovalContextTTL {
-			delete(r.approvals, id)
-		}
-	}
-}
-
-// PendingApprovals reports how many approval requests are waiting for a human.
-func (r *Reconciler) PendingApprovals() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.approvals)
-}
-
-// ResumeAfterDecision continues a remediation that was waiting for a human, once
-// the Slack interaction handler has recorded decision ("approved" or "denied")
-// by decidedBy for actionID. It is safe to call more than once for the same
-// action (double click, Slack retry): only the first call finds the parked
-// request, so the action runs at most once.
-//
-// The auto cap is not counted again: OnDiagnosis counted this attempt when the
-// request was created.
-func (r *Reconciler) ResumeAfterDecision(ctx context.Context, actionID, decidedBy, decision string) {
-	p, ok := r.takeApproval(actionID)
-
-	// Anything but an explicit approval is a denial: fail closed.
-	if decision != "approved" {
-		slog.Info("approval denied, not executing", "incident_id", p.incidentID, "action_id", actionID, "decided_by", decidedBy)
-		if err := r.store.WriteAudit(ctx, p.incidentID, "approval_denied", map[string]any{
-			"action_id": actionID, "action": p.diagnosis.RecommendedAction, "decided_by": decidedBy,
-		}); err != nil {
-			slog.Error("WriteAudit failed", "incident_id", p.incidentID, "error", err)
-		}
-		return
-	}
-	if !ok {
-		r.approvalContextLost(ctx, actionID, decidedBy)
-		return
-	}
-
-	// The admin may have switched the action off since the request was posted.
-	// One snapshot decides; the safety floor is checked too, though nothing
-	// should have been parked for it.
-	action := p.diagnosis.RecommendedAction
-	if gate.IsInSafetyFloor(action) || !r.policySnapshot().ActionEnabled(action) {
-		r.rejectDisabledAction(ctx, p.incident, p.incidentID, &p.diagnosis, decidedBy)
-		return
-	}
-
-	slog.Info("approval received, executing", "incident_id", p.incidentID, "action_id", actionID, "action", action, "decided_by", decidedBy)
-	r.executeAndVerify(ctx, p.incident, p.incidentID, actionID, decidedBy, &p.diagnosis)
-}
-
-// approvalContextLost handles an approval for an action SAGE is no longer
-// holding: the backend restarted, the request expired, or an earlier decision
-// already handled it. It cannot tell which incident this was, so it runs
-// nothing and tells a human; guessing at an execution without the incident's
-// signals would mean acting without being able to verify the result.
-func (r *Reconciler) approvalContextLost(ctx context.Context, actionID, decidedBy string) {
-	slog.Warn("approval for an action with no pending context, not executing", "action_id", actionID, "decided_by", decidedBy)
-
-	// The incident is unknown, so the audit row has no incident (stored as NULL).
-	if err := r.store.WriteAudit(ctx, "", "approval_context_lost", map[string]any{
-		"action_id": actionID, "decided_by": decidedBy,
-		"reason": "no pending approval for this action: backend restarted, request expired or already handled",
-	}); err != nil {
-		slog.Error("WriteAudit failed", "action_id", actionID, "error", err)
-	}
-
-	ts, err := r.slack.PostNotification(ctx, slackapproval.NotificationRequest{
-		ActionID: actionID,
-		Action: "none — an approval for action " + actionID + " arrived, but SAGE no longer has the incident context " +
-			"(the backend restarted, the request expired, or it was already handled), so nothing was run; " +
-			"if the incident is still open it must be re-triggered",
-		Outcome: "approval_context_lost",
-	})
-	if err != nil {
-		slog.Error("PostNotification failed", "action_id", actionID, "error", err)
-	} else {
-		slog.Info("approval-context-lost alert posted to Slack", "action_id", actionID, "slack_ts", ts)
-	}
+	r.executeAndVerify(ctx, incident, incidentID, actionID, "", &diag, approvedChoice{})
 }
 
 // handleOrphanedDiagnosis handles a diagnosis callback whose incident ID
@@ -486,7 +428,7 @@ func (r *Reconciler) handleOrphanedDiagnosis(ctx context.Context, incidentID str
 	ts, err := r.slack.PostNotification(ctx, slackapproval.NotificationRequest{
 		IncidentID: incidentID, ActionID: "",
 		FailureMode: diag.FailureMode,
-		Action:      "none — incident context lost after a backend restart, manual review required for incident " + incidentID,
+		Action:      "none — incident context lost after a backend restart, manual review required for incident " + slackapproval.EscapeMrkdwn(incidentID),
 		Outcome:     "orphaned",
 	})
 	if err != nil {
@@ -503,13 +445,31 @@ func (r *Reconciler) handleOrphanedDiagnosis(ctx context.Context, incidentID str
 // automated remediation for "none" today (executeAndVerify only knows how
 // to restart a pod), so this records the outcome and alerts a human rather
 // than silently doing nothing or, worse, restarting anyway.
+//
+// A quiet failure mode (analyze.IsQuietNoAction, e.g. an evicted pod) is
+// audited with quiet=true and logged but not posted: "none" is the expected
+// rule answer there, and a node-pressure storm would otherwise post one
+// misleading Slack message per evicted pod. The failure mode is text the model
+// wrote, so it only counts when the incident really carries a PodEvicted
+// signal; otherwise an injected "PodEvicted" would silence the escalation.
 func (r *Reconciler) handleNoActionDiagnosis(ctx context.Context, incident correlate.Incident, incidentID string, diag *analyze.Diagnosis) {
-	slog.Info("diagnosis recommended no action, skipping execution", "incident_id", incidentID, "failure_mode", diag.FailureMode)
+	quiet := analyze.IsQuietNoAction(diag.FailureMode) && hasEvictedSignal(incident)
+	slog.Info("diagnosis recommended no action, skipping execution", "incident_id", incidentID, "failure_mode", diag.FailureMode, "quiet", quiet)
 
-	if err := r.store.WriteAudit(ctx, incidentID, "diagnosis_no_action", map[string]any{
-		"failure_mode": diag.FailureMode, "confidence": diag.Confidence,
-	}); err != nil {
+	detail := map[string]any{"failure_mode": diag.FailureMode, "confidence": diag.Confidence}
+	if quiet {
+		detail["quiet"] = true
+	}
+	// The rule's explanation: with a quiet mode nothing goes to Slack, so this
+	// entry is where a human reads why.
+	if diag.Summary != "" {
+		detail["summary"] = diag.Summary
+	}
+	if err := r.store.WriteAudit(ctx, incidentID, "diagnosis_no_action", detail); err != nil {
 		slog.Error("WriteAudit failed", "incident_id", incidentID, "error", err)
+	}
+	if quiet {
+		return
 	}
 
 	ts, err := r.slack.PostNotification(ctx, slackapproval.NotificationRequest{
@@ -529,8 +489,10 @@ func (r *Reconciler) handleNoActionDiagnosis(ctx context.Context, incident corre
 // is created, but the audit trail and Slack say why. The caller has already
 // marked the incident as diagnosed, so a redelivered callback never reaches
 // here a second time. decidedBy is the approver when this is an approved
-// request found disabled by ResumeAfterDecision, "" for a fresh diagnosis.
-func (r *Reconciler) rejectDisabledAction(ctx context.Context, incident correlate.Incident, incidentID string, diagnosis *analyze.Diagnosis, decidedBy string) {
+// request found disabled by Decide, "" for a fresh diagnosis. actionID is the
+// action row of that approved request, which is recorded as not executed so
+// the incident does not read "executing" for good; "" when there is none.
+func (r *Reconciler) rejectDisabledAction(ctx context.Context, incident correlate.Incident, incidentID, actionID string, diagnosis *analyze.Diagnosis, decidedBy string) {
 	action := diagnosis.RecommendedAction
 	slog.Warn("recommended action is disabled in settings, not executing",
 		"incident_id", incidentID, "action", action, "namespace", incident.Namespace, "name", incident.Name)
@@ -542,6 +504,7 @@ func (r *Reconciler) rejectDisabledAction(ctx context.Context, incident correlat
 	if err := r.store.WriteAudit(ctx, incidentID, "action_disabled", detail); err != nil {
 		slog.Error("WriteAudit failed", "incident_id", incidentID, "error", err)
 	}
+	r.markNotExecuted(ctx, actionID)
 
 	ts, err := r.slack.PostNotification(ctx, slackapproval.NotificationRequest{
 		IncidentID: incidentID, ActionID: "",
@@ -576,14 +539,128 @@ func (r *Reconciler) rejectInvalidParams(ctx context.Context, incident correlate
 	ts, err := r.slack.PostNotification(ctx, slackapproval.NotificationRequest{
 		IncidentID: incidentID, ActionID: "",
 		FailureMode: diagnosis.FailureMode,
-		Action:      "none — " + FormatActionParams(action, diagnosis.ActionParams) + " has invalid params (" + reason.Error() + "), nothing was run; manual intervention required",
-		Namespace:   incident.Namespace, Name: incident.Name, Outcome: "invalid_params",
+		// The parameter values come from the model and the reason can quote them, so
+		// both are escaped for Slack mrkdwn. The audit row above keeps them raw.
+		Action: "none — " + slackapproval.EscapeMrkdwn(FormatActionParams(action, diagnosis.ActionParams)) +
+			" has invalid params (" + slackapproval.EscapeMrkdwn(reason.Error()) + "), nothing was run; manual intervention required",
+		Namespace: incident.Namespace, Name: incident.Name, Outcome: "invalid_params",
 	})
 	if err != nil {
 		slog.Error("PostNotification failed", "incident_id", incidentID, "error", err)
 	} else {
 		slog.Info("invalid-params alert posted to Slack", "incident_id", incidentID, "slack_ts", ts)
 	}
+}
+
+// notAuthPullReason is the action_not_applicable reason for
+// set_image_pull_secret on an incident without a pull_cause=auth signal.
+const notAuthPullReason = "the image pull did not fail on registry authentication (no pull_cause=auth signal)"
+
+// Reasons for action_not_applicable on an evicted pod (see evictedMismatch).
+const (
+	notEvictedReason       = "cleanup_failed_pod fits only a Pod incident that was diagnosed PodEvicted and saw a PodEvicted signal"
+	evictedRuleOnlyReason  = "an evicted pod is decided by a rule: only cleanup_failed_pod or no action may be taken for it"
+	cleanupNeedsAutoReason = "cleanup_needs_auto_mode"
+)
+
+// evictedMismatch is "" when the diagnosis's action fits the incident as far as
+// PodEvicted goes, else the action_not_applicable reason. The diagnosis half is
+// analyze.AppliesToFailureMode, the one definition (PodEvicted fits only the
+// actions that NeedEvictedPod, and they fit nothing else); the incident's own
+// signals are the second half: cleanup_failed_pod needs a PodEvicted signal, and
+// any other action is refused when one is present, since PodEvicted is
+// rule-only and ai/ never asks the model about it. Names outside the catalog are
+// left to their own checks.
+func evictedMismatch(incident correlate.Incident, diag *analyze.Diagnosis) string {
+	action := diag.RecommendedAction
+	if !analyze.ValidActions[action] || action == analyze.ActionNone {
+		return ""
+	}
+	needsEvicted := analyze.NeedsEvictedPod(action)
+	switch {
+	case !analyze.AppliesToFailureMode(action, diag.FailureMode):
+	case needsEvicted && !hasEvictedSignal(incident):
+	case !needsEvicted && hasEvictedSignal(incident):
+	default:
+		return ""
+	}
+	if needsEvicted {
+		return notEvictedReason
+	}
+	return evictedRuleOnlyReason
+}
+
+// hasEvictedSignal reports whether any of the incident's signals is a PodEvicted.
+func hasEvictedSignal(incident correlate.Incident) bool {
+	for _, s := range incident.Signals {
+		if s.Type == analyze.FailureModePodEvicted {
+			return true
+		}
+	}
+	return false
+}
+
+// notDeploymentReason is the action_not_applicable reason for
+// set_image_pull_secret on a pod that no Deployment manages.
+const notDeploymentReason = "pod is not managed by a Deployment"
+
+// notDeploymentManaged reports whether the incident's pod is structurally not
+// owned by a Deployment (k8sresolve.ErrNotDeploymentManaged). It is false when
+// there is no cluster client or the lookup failed for any other reason, so
+// those cases keep their existing path.
+func (r *Reconciler) notDeploymentManaged(ctx context.Context, incident correlate.Incident) bool {
+	if r.clientset == nil {
+		return false
+	}
+	_, err := k8sresolve.OwningDeployment(ctx, r.clientset, incident.Namespace, incident.Name)
+	return errors.Is(err, k8sresolve.ErrNotDeploymentManaged)
+}
+
+// hasPullCauseAuth reports whether any of the incident's signals says its image
+// pull failed on registry authentication.
+func hasPullCauseAuth(incident correlate.Incident) bool {
+	for _, s := range incident.Signals {
+		if s.Labels[signal.LabelPullCause] == analyze.PullCauseAuth {
+			return true
+		}
+	}
+	return false
+}
+
+// rejectNotApplicable handles a diagnosis whose action does not fit the
+// incident: its Kind (analyze.AppliesToKind, reason "") or, with reason set,
+// something else about it (set_image_pull_secret without a pull_cause=auth
+// signal, or on a pod no Deployment manages). Nothing executes, no action row is created, nothing is parked and
+// the attempt cap is untouched, but the audit trail and Slack say why, like
+// rejectInvalidParams.
+func (r *Reconciler) rejectNotApplicable(ctx context.Context, incident correlate.Incident, incidentID string, diagnosis *analyze.Diagnosis, reason string) {
+	action := diagnosis.RecommendedAction
+	slog.Warn("recommended action does not apply to the incident, not executing",
+		"incident_id", incidentID, "action", action, "kind", incident.Kind, "namespace", incident.Namespace, "name", incident.Name, "reason", reason)
+
+	detail := map[string]any{"action": action, "incident_kind": incident.Kind}
+	note := "none — " + action + " does not apply to a " + incident.Kind + " incident, nothing was run; manual intervention required"
+	if reason != "" {
+		detail["reason"] = reason
+		switch reason {
+		case notDeploymentReason:
+			note = "none — " + action + " applies only to a pod managed by a Deployment, and this one is not (a bare pod, or owned by a StatefulSet, DaemonSet or Job); nothing was run; manual intervention required"
+		case notEvictedReason:
+			note = "none — " + action + " does not apply to this incident: it fits only a pod the kubelet evicted (PodEvicted); nothing was run; manual intervention required"
+		case evictedRuleOnlyReason:
+			note = "none — " + action + " does not apply to an evicted pod: only cleanup_failed_pod or no action may be taken for it; nothing was run; manual intervention required"
+		default:
+			note = "none — " + action + " applies only to an image pull that failed on registry authentication, and this one did not; nothing was run; manual intervention required"
+		}
+	}
+	if err := r.store.WriteAudit(ctx, incidentID, "action_not_applicable", detail); err != nil {
+		slog.Error("WriteAudit failed", "incident_id", incidentID, "error", err)
+	}
+	r.postNote(ctx, slackapproval.NotificationRequest{
+		IncidentID: incidentID, FailureMode: diagnosis.FailureMode,
+		Action:    note,
+		Namespace: incident.Namespace, Name: incident.Name, Outcome: "not_applicable",
+	}, "not-applicable")
 }
 
 // suppressRemediation records that auto-remediation has given up on
@@ -630,29 +707,78 @@ func (r *Reconciler) forgetObjectSignals(namespace, kind, name string) {
 	r.pending = remaining
 }
 
+// approvedChoice is what the approver picked in Slack for an action that
+// needs a pick (set_image_pull_secret), with the Deployment it was offered
+// for. Zero for every other action and for auto mode.
+type approvedChoice struct {
+	SecretName string
+	Deployment string
+}
+
+// describeAction is the action as Slack notes name it: its params, or for a
+// picked choice the name the human picked and where it goes.
+//
+// The result goes into Slack mrkdwn and params come from the model, so it is
+// escaped here (once); the audit rows keep the raw values.
+func describeAction(diagnosis *analyze.Diagnosis, choice approvedChoice) string {
+	if choice.SecretName != "" {
+		return slackapproval.EscapeMrkdwn(FormatActionParams(diagnosis.RecommendedAction, map[string]any{"secret_name": choice.SecretName, "deployment": choice.Deployment}))
+	}
+	return slackapproval.EscapeMrkdwn(FormatActionParams(diagnosis.RecommendedAction, diagnosis.ActionParams))
+}
+
 // approvedBy is the person who approved the action on Slack, or "" when auto
 // mode ran it with no approval step; it only changes the wording of the Slack
-// notification afterwards.
-func (r *Reconciler) executeAndVerify(ctx context.Context, incident correlate.Incident, incidentID, actionID, approvedBy string, diagnosis *analyze.Diagnosis) {
-	deploymentName, err := r.execute(ctx, incident, diagnosis)
+// notification afterwards. choice is what they picked, if the action needs it.
+func (r *Reconciler) executeAndVerify(ctx context.Context, incident correlate.Incident, incidentID, actionID, approvedBy string, diagnosis *analyze.Diagnosis, choice approvedChoice) {
+	label := describeAction(diagnosis, choice)
+	target, err := r.execute(ctx, incident, diagnosis, choice)
 	if err != nil {
-		slog.Error("remediation execution failed", "incident_id", incidentID, "action_id", actionID, "action", diagnosis.RecommendedAction, "namespace", incident.Namespace, "name", incident.Name, "error", err)
+		r.recordExecutionFailure(ctx, incident, incidentID, actionID, approvedBy, target, diagnosis, label, err)
 		return
 	}
 	slog.Info("remediation executed", "incident_id", incidentID, "action_id", actionID, "action", diagnosis.RecommendedAction, "namespace", incident.Namespace, "name", incident.Name)
-	if err := r.store.MarkExecuted(ctx, actionID); err != nil {
+	// What follows a long wait is recorded on a context of its own: ctx may be
+	// at its deadline already, and a record written on it would be lost.
+	recCtx, recCancel := recordContext(ctx)
+	if err := r.store.MarkExecuted(recCtx, actionID); err != nil {
 		slog.Error("MarkExecuted failed", "action_id", actionID, "error", err)
 	}
+	recCancel()
 
-	healthy, err := r.verify(ctx, incident, diagnosis, deploymentName)
+	healthy, err := r.verify(ctx, incident, diagnosis, target)
+	// verify may have used up the whole budget: record on a fresh context.
+	ctx, cancelRecord := recordContext(ctx)
+	defer cancelRecord()
 	if err != nil {
 		slog.Error("verification failed", "incident_id", incidentID, "action_id", actionID, "error", err)
+		// The action did run (executed_at stays set), but nobody knows whether
+		// it helped.
+		r.failRemediation(ctx, incident, incidentID, actionID, approvedBy, suspendedCronJob(incident, diagnosis, target), diagnosis, "verification_failed", "unverified",
+			label+" ran, but could not be verified ("+slackapproval.EscapeMrkdwn(err.Error())+"); check the workload, manual intervention may be required", err)
+		return
+	}
+	if !healthy && diagnosis.RecommendedAction == analyze.ActionSetImagePullSecret {
+		// A pull secret that is wrong for the registry leaves the rollout
+		// stuck. It is reported once and never retried: picking another
+		// secret is a human's call.
+		r.failRemediation(ctx, incident, incidentID, actionID, approvedBy, "", diagnosis, "verification_failed", "unresolved",
+			label+" ran, but Deployment "+incident.Namespace+"/"+slackapproval.EscapeMrkdwn(target)+" did not finish rolling out: the secret may be wrong for this registry, or the cause is elsewhere. "+
+				"It is not retried. To undo, remove "+slackapproval.EscapeMrkdwn(choice.SecretName)+" from spec.template.spec.imagePullSecrets: kubectl edit deployment "+slackapproval.EscapeMrkdwn(target)+" -n "+incident.Namespace,
+			fmt.Errorf("deployment %s/%s did not finish rolling out after adding pull secret %s", incident.Namespace, target, choice.SecretName))
 		return
 	}
 	outcome := "resolved"
-	if !healthy {
+	switch {
+	case !healthy:
 		outcome = "unresolved"
+	case diagnosis.RecommendedAction == analyze.ActionSuspendCronJob:
+		// Suspending stops new Jobs; the cause is still there.
+		outcome = slackapproval.OutcomeContained
 	}
+	// Named only when the action changed something other than the incident's
+	// own object, which only suspend_cronjob does.
+	noteTarget := suspendedCronJob(incident, diagnosis, target)
 	slog.Info("remediation verified", "incident_id", incidentID, "action_id", actionID, "outcome", outcome)
 	if err := r.store.MarkVerified(ctx, actionID, outcome); err != nil {
 		slog.Error("MarkVerified failed", "action_id", actionID, "error", err)
@@ -663,8 +789,8 @@ func (r *Reconciler) executeAndVerify(ctx context.Context, incident correlate.In
 
 	ts, err := r.slack.PostNotification(ctx, slackapproval.NotificationRequest{
 		IncidentID: incidentID, ActionID: actionID,
-		FailureMode: diagnosis.FailureMode, Action: FormatActionParams(diagnosis.RecommendedAction, diagnosis.ActionParams),
-		Namespace: incident.Namespace, Name: incident.Name, Outcome: outcome, ApprovedBy: approvedBy,
+		FailureMode: diagnosis.FailureMode, Action: label,
+		Namespace: incident.Namespace, Name: incident.Name, Outcome: outcome, ApprovedBy: approvedBy, Target: noteTarget,
 	})
 	if err != nil {
 		slog.Error("PostNotification failed", "incident_id", incidentID, "action_id", actionID, "error", err)
@@ -673,14 +799,91 @@ func (r *Reconciler) executeAndVerify(ctx context.Context, incident correlate.In
 	}
 }
 
+func (r *Reconciler) recordExecutionFailure(ctx context.Context, incident correlate.Incident, incidentID, actionID, approvedBy, target string,
+	diagnosis *analyze.Diagnosis, label string, err error) {
+	slog.Error("remediation execution failed", "incident_id", incidentID, "action_id", actionID, "action", diagnosis.RecommendedAction, "namespace", incident.Namespace, "name", incident.Name, "error", err)
+	detail := slackapproval.EscapeMrkdwn(err.Error())
+	if errors.Is(err, mcpexecute.ErrOutcomeUnconfirmed) {
+		r.failRemediation(ctx, incident, incidentID, actionID, approvedBy, suspendedCronJob(incident, diagnosis, target), diagnosis, "remediation_failed", "unverified",
+			label+" may have run, but SAGE could not confirm the result ("+detail+"); check the workload before retrying", err)
+		return
+	}
+	r.failRemediation(ctx, incident, incidentID, actionID, approvedBy, "", diagnosis, "remediation_failed", "not_executed",
+		label+" was NOT run: "+detail+"; manual intervention is required", err)
+}
+
+// recordContext is a fresh context for writing the end of a remediation: it
+// keeps ctx's values but not its cancellation or deadline, and has a bounded
+// budget of its own (panicRecordTimeout).
+func recordContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), panicRecordTimeout)
+}
+
+// markNotExecuted records an action row as refused ("not_executed"), which
+// takes its incident out of "executing" and "awaiting approval". A blank
+// actionID (no row exists) is a no-op.
+func (r *Reconciler) markNotExecuted(ctx context.Context, actionID string) {
+	if actionID == "" {
+		return
+	}
+	if err := r.store.MarkFailed(ctx, actionID, "not_executed"); err != nil {
+		slog.Error("MarkFailed failed", "action_id", actionID, "error", err)
+	}
+}
+
+// failRemediation records an action that was refused by the executor
+// ("not_executed") or ran but could not be verified ("unverified"): an audit
+// event, an outcome on the action row (which takes the incident out of
+// "executing", see store.DeriveState) and a Slack note, like the other
+// escalations above. slackAction is the human-readable sentence for the note.
+// target is the CronJob a suspend_cronjob may have suspended ("" when nothing
+// may have changed it), so the note can say how to unsuspend it.
+func (r *Reconciler) failRemediation(ctx context.Context, incident correlate.Incident, incidentID, actionID, approvedBy, target string,
+	diagnosis *analyze.Diagnosis, auditEvent, outcome, slackAction string, cause error) {
+	// The run's context is often the one that just expired (a hung executor, a
+	// long verify), and a failure recorded on it would be lost.
+	ctx, cancel := recordContext(ctx)
+	defer cancel()
+	if err := r.store.WriteAudit(ctx, incidentID, auditEvent, map[string]any{
+		"action": diagnosis.RecommendedAction, "error": cause.Error(), "approved_by": approvedBy,
+	}); err != nil {
+		slog.Error("WriteAudit failed", "incident_id", incidentID, "error", err)
+	}
+	if err := r.store.MarkFailed(ctx, actionID, outcome); err != nil {
+		slog.Error("MarkFailed failed", "action_id", actionID, "outcome", outcome, "error", err)
+	}
+
+	ts, err := r.slack.PostNotification(ctx, slackapproval.NotificationRequest{
+		IncidentID: incidentID, ActionID: actionID,
+		FailureMode: diagnosis.FailureMode, Action: slackAction,
+		Namespace: incident.Namespace, Name: incident.Name, Outcome: outcome, ApprovedBy: approvedBy, Target: target,
+	})
+	if err != nil {
+		slog.Error("PostNotification failed", "incident_id", incidentID, "action_id", actionID, "error", err)
+	} else {
+		slog.Info("remediation-failure alert posted to Slack", "incident_id", incidentID, "action_id", actionID, "outcome", outcome, "slack_ts", ts)
+	}
+}
+
 // execute dispatches to the right Remediator method for diagnosis's
 // action, extracting parameters from diagnosis.ActionParams with safe type
 // assertions. ai/ already validates these before sending them (see
 // ai/ai/investigate.py), but a malformed/missing param here is treated the
 // same as a failed Kubernetes call: logged and aborted, never a partial or
-// guessed execution. Returns "" for restart_pod (which verifies by pod
-// label, not by Deployment name).
-func (r *Reconciler) execute(ctx context.Context, incident correlate.Incident, diagnosis *analyze.Diagnosis) (string, error) {
+// guessed execution. Returns the object verify reads back: the Deployment's
+// name, the CronJob's name for suspend_cronjob, "" for restart_pod (which
+// verifies by pod label). An action that does not fit the incident's Kind is
+// refused here too, though OnDiagnosis already refused it before the gate.
+func (r *Reconciler) execute(ctx context.Context, incident correlate.Incident, diagnosis *analyze.Diagnosis, choice approvedChoice) (string, error) {
+	if analyze.ValidActions[diagnosis.RecommendedAction] && !analyze.AppliesToKind(diagnosis.RecommendedAction, incident.Kind) {
+		return "", fmt.Errorf("%s does not apply to a %s incident", diagnosis.RecommendedAction, incident.Kind)
+	}
+	if analyze.NeedsPullCauseAuth(diagnosis.RecommendedAction) && !hasPullCauseAuth(incident) {
+		return "", fmt.Errorf("%s does not apply: %s", diagnosis.RecommendedAction, notAuthPullReason)
+	}
+	if reason := evictedMismatch(incident, diagnosis); reason != "" {
+		return "", fmt.Errorf("%s does not apply: %s", diagnosis.RecommendedAction, reason)
+	}
 	switch diagnosis.RecommendedAction {
 	case analyze.ActionRestartPod:
 		return "", r.restarter.RestartPod(ctx, incident.Namespace, incident.Name)
@@ -707,6 +910,28 @@ func (r *Reconciler) execute(ctx context.Context, incident correlate.Incident, d
 			return "", fmt.Errorf("loosen_probes: %w", err)
 		}
 		return r.restarter.LoosenProbes(ctx, incident.Namespace, incident.Name, probe, changes)
+	case analyze.ActionSuspendCronJob:
+		if len(diagnosis.ActionParams) != 0 {
+			return "", fmt.Errorf("suspend_cronjob: takes no action_params")
+		}
+		// The target comes from the incident (the failed Job), never the model.
+		return r.restarter.SuspendCronJob(ctx, incident.Namespace, incident.Name)
+	case analyze.ActionSetImagePullSecret:
+		if len(diagnosis.ActionParams) != 0 {
+			return "", fmt.Errorf("set_image_pull_secret: takes no action_params")
+		}
+		// The name comes from the approver's pick, the Deployment from the
+		// incident; the executor re-checks the name against the candidates.
+		if choice.SecretName == "" || choice.Deployment == "" {
+			return "", fmt.Errorf("set_image_pull_secret: no pull secret was picked in Slack")
+		}
+		return choice.Deployment, r.restarter.SetImagePullSecret(ctx, incident.Namespace, choice.Deployment, choice.SecretName)
+	case analyze.ActionCleanupFailedPod:
+		if len(diagnosis.ActionParams) != 0 {
+			return "", fmt.Errorf("cleanup_failed_pod: takes no action_params")
+		}
+		// The pod is the incident's own, never one the model names.
+		return "", r.restarter.CleanupFailedPod(ctx, incident.Namespace, incident.Name)
 	default:
 		return "", fmt.Errorf("unrecognized recommended_action %q", diagnosis.RecommendedAction)
 	}
@@ -716,9 +941,25 @@ func (r *Reconciler) execute(ctx context.Context, incident correlate.Incident, d
 // to gate, for the actions whose params can be refused outright. nil means
 // nothing is known to be wrong; execute still extracts and checks its own.
 func validateActionParams(diagnosis *analyze.Diagnosis) error {
-	if diagnosis.RecommendedAction == analyze.ActionScaleDeployment {
+	switch diagnosis.RecommendedAction {
+	case analyze.ActionScaleDeployment:
 		_, err := scaleReplicasParam(diagnosis.ActionParams)
 		return err
+	case analyze.ActionSuspendCronJob:
+		// The CronJob is derived from the incident; the model names nothing.
+		if len(diagnosis.ActionParams) != 0 {
+			return fmt.Errorf("suspend_cronjob takes no action_params")
+		}
+	case analyze.ActionSetImagePullSecret:
+		// The secret is picked by a human in Slack; the model names nothing.
+		if len(diagnosis.ActionParams) != 0 {
+			return fmt.Errorf("set_image_pull_secret takes no action_params (a human picks the secret in Slack)")
+		}
+	case analyze.ActionCleanupFailedPod:
+		// The pod is the incident's own; the model names nothing.
+		if len(diagnosis.ActionParams) != 0 {
+			return fmt.Errorf("cleanup_failed_pod takes no action_params")
+		}
 	}
 	return nil
 }
@@ -726,7 +967,7 @@ func validateActionParams(diagnosis *analyze.Diagnosis) error {
 // scaleReplicasParam extracts and range-checks scale_deployment's replicas: a
 // whole number from analyze.ScaleMinReplicas to analyze.ScaleMaxReplicas. 0 is
 // out on purpose, since scale-to-zero is a human decision (the scale_to_zero
-// safety floor). The executor checks the scale-up bound against the live count.
+// safety floor). The executor checks the one-step bounds (up and down) against the live count.
 func scaleReplicasParam(params map[string]any) (int32, error) {
 	if f, isFloat := params["replicas"].(float64); isFloat && f != math.Trunc(f) {
 		return 0, fmt.Errorf("replicas %v is not a whole number", f)
@@ -795,6 +1036,30 @@ func loosenProbesParams(params map[string]any) (string, map[string]int32, error)
 	return probe, changes, nil
 }
 
+// suspendedCronJob is the CronJob a suspend_cronjob that was sent may have
+// suspended: the name the executor returned, else the incident's cronjob_name
+// signal label. "" for any other action or when neither is known.
+func suspendedCronJob(incident correlate.Incident, diagnosis *analyze.Diagnosis, fromExecutor string) string {
+	if diagnosis.RecommendedAction != analyze.ActionSuspendCronJob {
+		return ""
+	}
+	if fromExecutor != "" {
+		return fromExecutor
+	}
+	return cronJobLabel(incident)
+}
+
+// cronJobLabel is the incident's cronjob_name signal label (k8swatch sets it
+// on a JobFailed signal when the Job has a CronJob owner), or "".
+func cronJobLabel(incident correlate.Incident) string {
+	for _, s := range incident.Signals {
+		if name := s.Labels[signal.LabelCronJobName]; name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
 // FormatActionParams renders diagnosis.ActionParams as a short, human-
 // readable suffix for Slack messages — e.g. "scale_deployment
 // (replicas=3)" or "patch_resources (memory_limit=512Mi)" — so a human
@@ -819,10 +1084,15 @@ func FormatActionParams(action string, params map[string]any) string {
 
 // verify checks the outcome, not the command: restart_pod by a ready pod with
 // the incident's labels, every Deployment-targeting action (rollout_restart
-// included) by the Deployment's rollout finishing.
-func (r *Reconciler) verify(ctx context.Context, incident correlate.Incident, diagnosis *analyze.Diagnosis, deploymentName string) (bool, error) {
-	if diagnosis.RecommendedAction == analyze.ActionRestartPod {
+// included) by the Deployment's rollout finishing, and suspend_cronjob (never
+// by pods) by reading spec.suspend back from the CronJob. target is what
+// execute returned.
+func (r *Reconciler) verify(ctx context.Context, incident correlate.Incident, diagnosis *analyze.Diagnosis, target string) (bool, error) {
+	switch diagnosis.RecommendedAction {
+	case analyze.ActionRestartPod:
 		return verify.CheckPodHealthy(ctx, r.clientset, incident.Namespace, incident.Signals[0].Labels, r.verifyTimeout, time.Second)
+	case analyze.ActionSuspendCronJob:
+		return verify.CheckCronJobSuspended(ctx, r.clientset, incident.Namespace, target)
 	}
-	return verify.CheckDeploymentRolledOut(ctx, r.clientset, incident.Namespace, deploymentName, r.verifyTimeout, time.Second)
+	return verify.CheckDeploymentRolledOut(ctx, r.clientset, incident.Namespace, target, r.verifyTimeout, time.Second)
 }

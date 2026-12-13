@@ -26,7 +26,7 @@ func TestFailClosed_ManualWithNothingEnabled(t *testing.T) {
 }
 
 func TestRemediationActions_FixedOrderAndCopy(t *testing.T) {
-	want := []string{"restart_pod", "scale_deployment", "patch_resources", "rollback_deployment", "rollout_restart", "loosen_probes"}
+	want := []string{"restart_pod", "scale_deployment", "patch_resources", "rollback_deployment", "rollout_restart", "loosen_probes", "suspend_cronjob", "set_image_pull_secret", "cleanup_failed_pod"}
 	got := policy.RemediationActions()
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("RemediationActions() = %v, want %v", got, want)

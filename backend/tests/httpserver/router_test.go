@@ -324,3 +324,30 @@ func TestNewRouter_MetricsWS_ValidTokenUpgradesAndReceivesPublishedResults(t *te
 		t.Errorf("got %+v, want route=/x", got)
 	}
 }
+
+// The rule's explanation travels as an optional summary: trimmed and capped at
+// 500 characters, and absent means "".
+func TestNewRouter_DiagnosisCallback_CarriesTheSummary(t *testing.T) {
+	long := strings.Repeat("é", 700)
+	for name, c := range map[string]struct{ body, want string }{
+		"absent":  {`{"failure_mode":"PodEvicted","recommended_action":"none","confidence":0.9}`, ""},
+		"trimmed": {`{"failure_mode":"PodEvicted","recommended_action":"none","confidence":0.9,"summary":"  evicted for memory pressure \n"}`, "evicted for memory pressure"},
+		"capped":  {`{"failure_mode":"PodEvicted","recommended_action":"none","confidence":0.9,"summary":"` + long + `"}`, strings.Repeat("é", 500)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			slackClient := slackapproval.NewClient("xoxb-test", "#sre-approvals", "signing-secret", http.DefaultClient)
+			receiver := &fakeDiagnosisReceiver{}
+			router := newTestRouter(slackClient, store.NewMemoryStore(), receiver)
+			req := httptest.NewRequest(http.MethodPost, "/internal/incidents/incident-1/diagnosis", strings.NewReader(c.body))
+			req.Header.Set("Authorization", "Bearer "+testDiagnosisToken)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+			}
+			if receiver.diag.Summary != c.want {
+				t.Errorf("summary = %q (%d bytes), want %q", receiver.diag.Summary, len(receiver.diag.Summary), c.want)
+			}
+		})
+	}
+}

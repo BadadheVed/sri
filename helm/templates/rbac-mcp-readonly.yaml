@@ -32,6 +32,16 @@ rules:
   - apiGroups: ["apps"]
     resources: ["deployments", "replicasets"]
     verbs: ["get", "list"]
+  # describe_cronjob (a CronJob, or a Job resolved to its CronJob, and its
+  # newest Jobs).
+  - apiGroups: ["batch"]
+    resources: ["cronjobs", "jobs"]
+    verbs: ["get", "list"]
+  # list_pull_secret_candidates: the imagePullSecrets NAMES ServiceAccounts
+  # use (pods are listed above). SAGE never reads a Secret.
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

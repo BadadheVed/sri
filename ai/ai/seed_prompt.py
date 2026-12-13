@@ -1,7 +1,7 @@
 """One-time (or safe-to-rerun) bootstrap: creates/updates the
-"sage-investigation" chat prompt in Langfuse from this module's own
-fallback text, so the seeded content and the local fallback can never
-drift apart.
+"sage-investigation" chat prompt (pods) and the "sage-investigation-job"
+chat prompt (failed Jobs) in Langfuse from this module's own fallback text,
+so the seeded content and the local fallback can never drift apart.
 
 Run via: python -m ai.seed_prompt
 
@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from langfuse import Langfuse
 
-from ai.prompts import PROMPT_NAME, _FALLBACK_MESSAGES
+from ai.prompts import JOB_PROMPT_NAME, PROMPT_NAME, _FALLBACK_MESSAGES, _JOB_FALLBACK_MESSAGES
 from ai.settings import load_settings
 
 
@@ -30,8 +30,9 @@ def seed() -> None:
         host=settings.langfuse_host,
         tracing_enabled=False,
     )
-    client.create_prompt(name=PROMPT_NAME, type="chat", prompt=_FALLBACK_MESSAGES, labels=["production"])
-    print(f"Seeded/updated prompt {PROMPT_NAME!r} in Langfuse, labeled 'production'.")
+    for name, messages in ((PROMPT_NAME, _FALLBACK_MESSAGES), (JOB_PROMPT_NAME, _JOB_FALLBACK_MESSAGES)):
+        client.create_prompt(name=name, type="chat", prompt=messages, labels=["production"])
+        print(f"Seeded/updated prompt {name!r} in Langfuse, labeled 'production'.")
 
 
 if __name__ == "__main__":

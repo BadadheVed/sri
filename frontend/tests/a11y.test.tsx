@@ -86,6 +86,22 @@ const permissions: PermissionsSettings = {
   safety_floor: ['delete_pvc'],
 }
 
+// The three newest actions and read tools, with the chips and notes they add.
+const permissionsNewActions: PermissionsSettings = {
+  actions: [
+    { name: 'restart_pod', enabled: true, effective: 'auto' },
+    { name: 'suspend_cronjob', enabled: true, effective: 'approval', approval_only: true },
+    { name: 'set_image_pull_secret', enabled: true, effective: 'approval', approval_only: true },
+    { name: 'cleanup_failed_pod', enabled: true, effective: 'auto' },
+    { name: 'rollout_restart', enabled: false, effective: 'disabled' },
+  ],
+  read_tools: [
+    { name: 'describe_cronjob', enabled: true },
+    { name: 'list_pull_secret_candidates', enabled: false },
+  ],
+  safety_floor: ['delete_pvc'],
+}
+
 const none = { set: false, last4: '', source: 'none' as const }
 const credentials = (storage_enabled: boolean): CredentialsSettings => ({
   storage_enabled,
@@ -145,6 +161,9 @@ const screens: [string, () => Promise<ReactNode> | ReactNode][] = [
   ],
   ['settings, remediation', () => <Frame><RemediationForm initial={{ mode: 'manual', max_auto_remediations: 5, source: 'stored' }} enabledActions={['restart_pod']} /></Frame>],
   ['settings, permissions', () => <Frame><TrustLadder initial={permissions} mode="manual" /></Frame>],
+  ['settings, permissions, new actions, auto mode', () => <Frame><TrustLadder initial={permissionsNewActions} mode="auto" /></Frame>],
+  ['settings, permissions, new actions, manual mode', () => <Frame><TrustLadder initial={permissionsNewActions} mode="manual" /></Frame>],
+  ['settings, permissions, read tools not enforced', () => <Frame><TrustLadder initial={{ ...permissions, read_tools_enforced: false }} mode="manual" /></Frame>],
   ['settings, credentials, storage on', () => <Frame><CredentialsForm initial={credentials(true)} /></Frame>],
   ['settings, credentials, storage off', () => <Frame><CredentialsForm initial={credentials(false)} /></Frame>],
 ]

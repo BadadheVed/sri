@@ -32,7 +32,7 @@ const STAGES = [
   },
   {
     name: 'Heal',
-    text: 'Restart, scale, patch resources or roll back, then SAGE checks that the cluster recovered.',
+    text: 'Restart, scale, roll back, relax probes and more (see Settings, Permissions), then SAGE checks that the cluster recovered.',
   },
   {
     name: 'Record',

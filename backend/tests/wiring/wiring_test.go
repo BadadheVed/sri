@@ -208,6 +208,32 @@ func TestFullRouter_RuntimeConfigIsOffWithoutItsToken(t *testing.T) {
 	}
 }
 
+// The read-tool switches take effect only when ai/ can fetch
+// /internal/runtime-config, so the permissions answer says whether the backend
+// serves it: it follows RUNTIME_CONFIG_TOKEN from the process settings.
+func TestFullRouter_PermissionsSayWhetherTheReadToolSwitchesAreEnforced(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		token string
+		want  string
+	}{
+		{"no runtime-config token", "", `"read_tools_enforced":false`},
+		{"runtime-config token set", runtimeToken, `"read_tools_enforced":true`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testSettings()
+			cfg.RuntimeConfigToken = tc.token
+			h, p := router(t, cfg, store.NewMemoryStore(), nil)
+			signup := map[string]string{"email": "admin@example.com", "password": "correct horse battery", "name": "Admin", "setup_token": p.GeneratedSetupToken}
+			cookie := call(h, "POST", "/api/auth/signup", signup).Result().Cookies()[0]
+			w := call(h, "GET", "/api/settings/permissions", nil, func(r *http.Request) { r.AddCookie(cookie) })
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), tc.want) {
+				t.Fatalf("permissions = %d %s, want it to contain %s", w.Code, w.Body, tc.want)
+			}
+		})
+	}
+}
+
 func TestFullRouter_CredentialStorageOffAnswers503(t *testing.T) {
 	h, p := router(t, testSettings(), store.NewMemoryStore(), nil)
 	signup := map[string]string{"email": "admin@example.com", "password": "correct horse battery", "name": "Admin", "setup_token": p.GeneratedSetupToken}

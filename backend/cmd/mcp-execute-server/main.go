@@ -28,7 +28,7 @@ type RestartPodOutput struct {
 type ScaleDeploymentInput struct {
 	Namespace string `json:"namespace" jsonschema:"the pod's namespace"`
 	Name      string `json:"name" jsonschema:"the pod's own name — the owning Deployment is resolved automatically"`
-	Replicas  int32  `json:"replicas" jsonschema:"desired replica count, 1 to 100; a scale-up is capped at max(2 x current, current + 2)"`
+	Replicas  int32  `json:"replicas" jsonschema:"desired replica count, 1 to 100; one step may go up to at most max(2 x current, current + 2) and down to at least half of current, rounded up"`
 }
 type ScaleDeploymentOutput struct {
 	Status         string `json:"status"`
@@ -76,6 +76,33 @@ type LoosenProbesInput struct {
 type LoosenProbesOutput struct {
 	Status         string `json:"status"`
 	DeploymentName string `json:"deployment_name"`
+}
+
+type SuspendCronJobInput struct {
+	Namespace string `json:"namespace" jsonschema:"the Job's namespace"`
+	Name      string `json:"name" jsonschema:"the failed Job's own name — the owning CronJob is resolved automatically"`
+}
+type SuspendCronJobOutput struct {
+	Status      string `json:"status"`
+	CronJobName string `json:"cronjob_name"`
+}
+
+type SetImagePullSecretInput struct {
+	Namespace  string `json:"namespace" jsonschema:"the Deployment's namespace"`
+	Deployment string `json:"deployment" jsonschema:"the Deployment's name"`
+	SecretName string `json:"secret_name" jsonschema:"the pull secret to add; must already be used by a Pod or ServiceAccount in the namespace"`
+}
+type SetImagePullSecretOutput struct {
+	Status         string `json:"status"`
+	DeploymentName string `json:"deployment_name"`
+}
+
+type CleanupFailedPodInput struct {
+	Namespace string `json:"namespace" jsonschema:"the pod's namespace"`
+	Name      string `json:"name" jsonschema:"the dead pod's own name"`
+}
+type CleanupFailedPodOutput struct {
+	Status string `json:"status" jsonschema:"'cleaned_up' once the pod is evicted or already gone"`
 }
 
 func main() {
@@ -166,16 +193,47 @@ func main() {
 		return nil, LoosenProbesOutput{Status: "loosened", DeploymentName: deploymentName}, nil
 	}
 
+	suspendCronJob := func(ctx context.Context, req *mcp.CallToolRequest, input SuspendCronJobInput) (*mcp.CallToolResult, SuspendCronJobOutput, error) {
+		cronJobName, err := executor.SuspendCronJob(ctx, input.Namespace, input.Name)
+		if err != nil {
+			slog.Error("suspend_cronjob failed", "namespace", input.Namespace, "name", input.Name, "error", err)
+			return nil, SuspendCronJobOutput{}, err
+		}
+		slog.Info("suspend_cronjob executed", "namespace", input.Namespace, "job", input.Name, "cronjob", cronJobName)
+		return nil, SuspendCronJobOutput{Status: "suspended", CronJobName: cronJobName}, nil
+	}
+
+	setImagePullSecret := func(ctx context.Context, req *mcp.CallToolRequest, input SetImagePullSecretInput) (*mcp.CallToolResult, SetImagePullSecretOutput, error) {
+		if err := executor.SetImagePullSecret(ctx, input.Namespace, input.Deployment, input.SecretName); err != nil {
+			slog.Error("set_image_pull_secret failed", "namespace", input.Namespace, "deployment", input.Deployment, "secret_name", input.SecretName, "error", err)
+			return nil, SetImagePullSecretOutput{}, err
+		}
+		slog.Info("set_image_pull_secret executed", "namespace", input.Namespace, "deployment", input.Deployment, "secret_name", input.SecretName)
+		return nil, SetImagePullSecretOutput{Status: "set", DeploymentName: input.Deployment}, nil
+	}
+
+	cleanupFailedPod := func(ctx context.Context, req *mcp.CallToolRequest, input CleanupFailedPodInput) (*mcp.CallToolResult, CleanupFailedPodOutput, error) {
+		if err := executor.CleanupFailedPod(ctx, input.Namespace, input.Name); err != nil {
+			slog.Error("cleanup_failed_pod failed", "namespace", input.Namespace, "name", input.Name, "error", err)
+			return nil, CleanupFailedPodOutput{}, err
+		}
+		slog.Info("cleanup_failed_pod executed", "namespace", input.Namespace, "name", input.Name)
+		return nil, CleanupFailedPodOutput{Status: "cleaned_up"}, nil
+	}
+
 	server := mcp.NewServer(&mcp.Implementation{Name: "sre-execute", Version: "v1.0.0"}, nil)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "restart_pod",
 		Description: "Evicts a pod through the Eviction API so its owning controller recreates it and PodDisruptionBudgets are honoured. Idempotent — safe to call on an already-gone pod. Refuses a pod with no controller or owned by a DaemonSet, and never deletes when a PodDisruptionBudget blocks the eviction.",
 	}, restartPod)
-	mcp.AddTool(server, &mcp.Tool{Name: "scale_deployment", Description: "Resolves the pod's owning Deployment and sets its replica count. Refuses zero, more than 100, and a scale-up beyond max(2 x current, current + 2)."}, scaleDeployment)
+	mcp.AddTool(server, &mcp.Tool{Name: "scale_deployment", Description: "Resolves the pod's owning Deployment and sets its replica count. Refuses zero, more than 100, a scale-up beyond max(2 x current, current + 2), and a scale-down below half of current (rounded up)."}, scaleDeployment)
 	mcp.AddTool(server, &mcp.Tool{Name: "patch_resources", Description: "Bumps memory/CPU limits on every container of the pod's owning Deployment."}, patchResources)
 	mcp.AddTool(server, &mcp.Tool{Name: "rollback_deployment", Description: "Reverts the pod's owning Deployment to its immediately previous ReplicaSet revision."}, rollbackDeployment)
 	mcp.AddTool(server, &mcp.Tool{Name: "rollout_restart", Description: "Restarts every pod of the pod's owning Deployment by stamping kubectl.kubernetes.io/restartedAt on its pod template. Refuses a paused Deployment or one with fewer than 2 replicas."}, rolloutRestart)
 	mcp.AddTool(server, &mcp.Tool{Name: "loosen_probes", Description: "Raises timing fields (timeout_seconds, failure_threshold, initial_delay_seconds, period_seconds) of one probe (liveness, readiness or startup) on every container of the pod's owning Deployment that has it. Never lowers a value and never adds a probe; errors when nothing would change. Refuses a paused Deployment."}, loosenProbes)
+	mcp.AddTool(server, &mcp.Tool{Name: "suspend_cronjob", Description: "Resolves the failed Job's owning CronJob and sets spec.suspend=true so it starts no new Jobs; touches no other field and no Job. Refuses a Job with no CronJob owner, and refuses unless the CronJob's 3 newest Jobs all failed. Already suspended is a no-op. It contains the failure, it does not fix it."}, suspendCronJob)
+	mcp.AddTool(server, &mcp.Tool{Name: "set_image_pull_secret", Description: "Adds secret_name to the imagePullSecrets of the Deployment's pod template; never removes or reorders an entry and touches no other field. Refuses a name that is not a valid Secret name or that no Pod or ServiceAccount in the namespace already uses as a pull secret. Already present is a no-op. Never reads a Secret."}, setImagePullSecret)
+	mcp.AddTool(server, &mcp.Tool{Name: "cleanup_failed_pod", Description: "Removes ONE pod object that is dead: its phase is Failed (for example after a node-pressure eviction) and it has a controller owner. Re-reads the pod first and refuses a pod that is not Failed, has no controller or is already being deleted; it goes through the Eviction API with a UID precondition so a new pod with the same name is never touched, and never falls back to a delete. Already gone is a no-op. Touches no other object."}, cleanupFailedPod)
 
 	handler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		return server

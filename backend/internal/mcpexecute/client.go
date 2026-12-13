@@ -3,22 +3,27 @@ package mcpexecute
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+// ErrOutcomeUnconfirmed means the executor might have applied the tool call.
+var ErrOutcomeUnconfirmed = errors.New("MCP action outcome could not be confirmed")
 
 type Client struct {
 	mcpClient  *mcp.Client
 	endpoint   string
 	httpClient *http.Client
 
-	mu      sync.Mutex
-	session *mcp.ClientSession
+	mu         sync.Mutex
+	session    *mcp.ClientSession
+	connecting chan struct{}
 }
 
 type authRoundTripper struct {
@@ -26,9 +31,24 @@ type authRoundTripper struct {
 	base  http.RoundTripper
 }
 
+type toolAttemptKey struct{}
+
+type toolAttempt struct {
+	posted  atomic.Bool
+	missing atomic.Bool
+}
+
 func (rt authRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	req.Header.Set("Authorization", "Bearer "+rt.token)
-	return rt.base.RoundTrip(req)
+	attempt, _ := req.Context().Value(toolAttemptKey{}).(*toolAttempt)
+	// Follow-up GETs can lose the response stream's session after the tool
+	// ran. Only the first POST represents dispatch of this specific tool call.
+	dispatch := req.Method == http.MethodPost && attempt != nil && attempt.posted.CompareAndSwap(false, true)
+	resp, err := rt.base.RoundTrip(req)
+	if dispatch && err == nil && resp.StatusCode == http.StatusNotFound {
+		attempt.missing.Store(true)
+	}
+	return resp, err
 }
 
 // NewClient connects to a running mcp-execute-server at endpoint,
@@ -48,11 +68,9 @@ func NewClient(ctx context.Context, endpoint, token string) (*Client, error) {
 }
 
 // connect performs one fresh MCP handshake and returns the resulting
-// session — used both by NewClient and by RestartPod's reconnect-on-failure
-// path below, so a session lost server-side doesn't need a process restart
-// to recover.
+// session. The client opens a new session after the previous one is retired.
 func (c *Client) connect(ctx context.Context) (*mcp.ClientSession, error) {
-	// This client only ever issues request/response tool calls (RestartPod)
+	// This client only ever issues request/response tool calls
 	// and never needs server-initiated pushes, so the standalone SSE stream
 	// is disabled: by default the SDK keeps a long-lived GET connection open
 	// for the life of the session, which would otherwise leak a connection
@@ -65,32 +83,45 @@ func (c *Client) connect(ctx context.Context) (*mcp.ClientSession, error) {
 	return c.mcpClient.Connect(ctx, transport, nil)
 }
 
-// callTool executes a tool call, transparently reconnecting once and
-// retrying if the session was lost (see connect's comment on
-// DisableStandaloneSSE) — shared by every remediation method.
+// callTool retries only when this tool POST was rejected for a missing
+// session. A lost response can follow a successful mutation.
 func (c *Client) callTool(ctx context.Context, name string, args map[string]any) (*mcp.CallToolResult, error) {
 	params := &mcp.CallToolParams{Name: name, Arguments: args}
-
-	c.mu.Lock()
-	session := c.session
-	c.mu.Unlock()
-
-	result, err := session.CallTool(ctx, params)
-	if err != nil {
-		slog.Warn("mcp session call failed, reconnecting and retrying once", "tool", name, "error", err)
-		session, err = c.reconnect(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("%s: session lost and reconnect failed: %w", name, err)
-		}
-		result, err = session.CallTool(ctx, params)
-		if err != nil {
+	var lastErr error
+	for range 2 {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		session, err := c.currentSession(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("%s: connect to MCP executor: %w", name, err)
+		}
+		attempt := new(toolAttempt)
+		result, err := session.CallTool(context.WithValue(ctx, toolAttemptKey{}, attempt), params)
+		if err == nil {
+			if result == nil {
+				return nil, fmt.Errorf("%w: %s returned no result", ErrOutcomeUnconfirmed, name)
+			}
+			if result.IsError {
+				return nil, fmt.Errorf("%s: %s", name, toolErrorText(result))
+			}
+			return result, nil
+		}
+		lastErr = fmt.Errorf("%s: %w", name, err)
+		if errors.Is(err, mcp.ErrSessionMissing) && attempt.missing.Load() {
+			c.retireSession(session)
+			continue
+		}
+		if attempt.posted.Load() {
+			c.retireSession(session)
+			return nil, fmt.Errorf("%w: %w", ErrOutcomeUnconfirmed, lastErr)
+		}
+		if errors.Is(err, mcp.ErrConnectionClosed) || errors.Is(err, mcp.ErrSessionMissing) {
+			c.retireSession(session)
+		}
+		return nil, lastErr
 	}
-	if result.IsError {
-		return nil, fmt.Errorf("%s: %s", name, toolErrorText(result))
-	}
-	return result, nil
+	return nil, lastErr
 }
 
 func (c *Client) RestartPod(ctx context.Context, namespace, name string) error {
@@ -151,6 +182,33 @@ func (c *Client) LoosenProbes(ctx context.Context, namespace, podName, probe str
 	return deploymentNameFromResult(result)
 }
 
+// SuspendCronJob sends the Job's name; the server resolves and suspends the
+// owning CronJob and returns its name.
+func (c *Client) SuspendCronJob(ctx context.Context, namespace, jobName string) (string, error) {
+	result, err := c.callTool(ctx, "suspend_cronjob", map[string]any{"namespace": namespace, "name": jobName})
+	if err != nil {
+		return "", err
+	}
+	return stringFromResult(result, "cronjob_name")
+}
+
+// SetImagePullSecret sends the Deployment's name and the secret name the
+// approver picked; the server checks the name against the namespace's
+// candidates again before it patches.
+func (c *Client) SetImagePullSecret(ctx context.Context, namespace, deployment, secretName string) error {
+	_, err := c.callTool(ctx, "set_image_pull_secret", map[string]any{"namespace": namespace, "deployment": deployment, "secret_name": secretName})
+	return err
+}
+
+// CleanupFailedPod asks the server to remove one dead pod through the Eviction
+// API: it re-checks that the pod is Failed, has a controller and is the same
+// pod (UID) before it evicts.
+// A pod already gone is a success.
+func (c *Client) CleanupFailedPod(ctx context.Context, namespace, podName string) error {
+	_, err := c.callTool(ctx, "cleanup_failed_pod", map[string]any{"namespace": namespace, "name": podName})
+	return err
+}
+
 // deploymentNameFromResult extracts "deployment_name" out of a successful
 // CallToolResult's StructuredContent. Verified against the pinned SDK
 // (github.com/modelcontextprotocol/go-sdk v1.6.1, mcp/server.go +
@@ -161,26 +219,62 @@ func (c *Client) LoosenProbes(ctx context.Context, namespace, podName, probe str
 // encoding/json into an `any`, which for a JSON object is always
 // map[string]any.
 func deploymentNameFromResult(result *mcp.CallToolResult) (string, error) {
+	return stringFromResult(result, "deployment_name")
+}
+
+// stringFromResult extracts a non-empty string field out of a successful
+// CallToolResult's StructuredContent (see deploymentNameFromResult).
+func stringFromResult(result *mcp.CallToolResult, key string) (string, error) {
 	sc, ok := result.StructuredContent.(map[string]any)
 	if !ok {
-		return "", fmt.Errorf("tool result missing structured content")
+		return "", fmt.Errorf("%w: tool result missing structured content", ErrOutcomeUnconfirmed)
 	}
-	name, ok := sc["deployment_name"].(string)
+	name, ok := sc[key].(string)
 	if !ok || name == "" {
-		return "", fmt.Errorf("tool result missing deployment_name")
+		return "", fmt.Errorf("%w: tool result missing %s", ErrOutcomeUnconfirmed, key)
 	}
 	return name, nil
 }
 
-func (c *Client) reconnect(ctx context.Context) (*mcp.ClientSession, error) {
-	session, err := c.connect(ctx)
-	if err != nil {
-		return nil, err
+func (c *Client) currentSession(ctx context.Context) (*mcp.ClientSession, error) {
+	for {
+		c.mu.Lock()
+		if session := c.session; session != nil {
+			c.mu.Unlock()
+			return session, nil
+		}
+		if ready := c.connecting; ready != nil {
+			c.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-ready:
+			}
+			continue
+		}
+		ready := make(chan struct{})
+		c.connecting = ready
+		c.mu.Unlock()
+
+		session, err := c.connect(ctx)
+		c.mu.Lock()
+		c.session = session
+		c.connecting = nil
+		close(ready)
+		c.mu.Unlock()
+		return session, err
 	}
+}
+
+func (c *Client) retireSession(session *mcp.ClientSession) {
 	c.mu.Lock()
-	c.session = session
-	c.mu.Unlock()
-	return session, nil
+	defer c.mu.Unlock()
+	if c.session == session {
+		c.session = nil
+		// SDK Close waits for outstanding calls. Let them finish without
+		// holding up the caller or shutting down a newer session.
+		go func() { _ = session.Close() }()
+	}
 }
 
 // toolErrorText extracts a human-readable message from a failed

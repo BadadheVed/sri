@@ -32,11 +32,12 @@ The active cluster is kept in the `cluster` query parameter, so it survives navi
 
 ## Environment variables
 
-Copy `.env.local.example` to `.env.local` and edit it. `BACKEND_URL` has a default in the code; `NEXT_PUBLIC_TOPOLOGY_WS_URL` has none.
+Copy `.env.local.example` to `.env.local` and edit it. `BACKEND_URL` has a default in the code; `TRUST_FORWARDED_FOR` is off unless set; `NEXT_PUBLIC_TOPOLOGY_WS_URL` has none.
 
 | Variable | Read by | Purpose |
 | --- | --- | --- |
 | `BACKEND_URL` | The Next.js server only | Where `/api/*` requests are forwarded. Default `http://localhost:8080`. It must be an `http` or `https` URL. It is never sent to the browser, so it has no `NEXT_PUBLIC_` prefix. |
+| `TRUST_FORWARDED_FOR` | The Next.js server only | Whether `/api/*` requests pass the client's `X-Forwarded-For` header on to the backend. Off by default; only the exact value `true` turns it on. The backend keys its per-IP login limit on that header, so turn it on only when a proxy or load balancer in front of this server overwrites or appends the real client IP. If it is on without such a proxy, any client can choose its own address and avoid the per-IP limit. While it is off, every user shares one per-IP limit bucket on the backend; the per-email limits still apply. Read at runtime, so changing it needs no rebuild. |
 | `NEXT_PUBLIC_TOPOLOGY_WS_URL` | The browser | The backend's topology WebSocket, for example `ws://localhost:8080/ws/topology`. Not a secret. If it is unset, `/topology` says live topology is not configured. |
 
 `NEXT_PUBLIC_*` values are inlined at `next build`, so changing `NEXT_PUBLIC_TOPOLOGY_WS_URL` needs a rebuild. `BACKEND_URL` is read at runtime and does not.
@@ -84,8 +85,9 @@ origin, and the frontend forwards it.
 - Path segments may contain only letters, digits and `. _ ~ -`. Encoded characters, `.` and
   `..` are refused, so a request cannot change which backend path it reaches.
 - Only a short list of request headers is forwarded (cookie, content-type, accept, origin,
-  user-agent, accept-language and x-forwarded-for). `Origin` is passed unchanged, because
-  the backend's origin check compares it to `ALLOWED_ORIGINS`.
+  user-agent and accept-language). `Origin` is passed unchanged, because the backend's
+  origin check compares it to `ALLOWED_ORIGINS`. `X-Forwarded-For` is forwarded only when
+  `TRUST_FORWARDED_FOR=true` (see Environment variables).
 - Request bodies are capped at 1 MiB, and the upstream call times out after 15 seconds.
   Redirects are not followed; they go back to the browser.
 - `proxy.ts` runs before pages load. It sends `/` to `/overview` when a session cookie
@@ -108,7 +110,7 @@ ticket (`POST /api/topology/ticket`), then opens the WebSocket to `NEXT_PUBLIC_T
 directly with `?ticket=`. A new ticket is requested for every connection attempt, including
 reconnects. If the server has topology switched off, the page says so and offers "Try again".
 
-The proxy does not forward `Authorization`, so cluster agents send their heartbeat directly to the backend, not through this web app. The Helm chart does not deploy the web app or expose that route yet.
+The agent heartbeat endpoint (`/api/agent/v1/heartbeat`) authenticates with a bearer token, and this proxy deliberately drops `Authorization`, so a real agent must call the backend directly, and the backend ingress does not expose `/api` yet. The agent is not built, so no remote cluster can send a heartbeat today. The Helm chart does not deploy the web app either.
 
 ## Theming
 
@@ -127,12 +129,25 @@ These are the current limits of the software. They are not hidden in the UI.
 - **Remote clusters only register and wait.** The agent that would run inside a remote
   cluster is not built yet, so a remote cluster can be registered but SAGE gets no data
   from it. The connect wizard waits for its first heartbeat.
-- **Slack approval is recorded, not acted on.** An approval or rejection is stored on the
-  incident, but it does not resume the held fix.
+- **Slack approval runs the held fix.** The first Approve click wins and the backend runs and
+  verifies the fix; a Deny, a click after the decision and an expired request run nothing. A
+  fix that was won but whose backend process died before it ran is not recovered.
 - **Read-tool toggles are advisory.** The "Look" permissions are enforced only by the AI
-  service. The read-only tool server does not enforce them.
+  service, and only when the backend has a runtime config token (`runtimeConfigToken` in the
+  Helm values). Without one, the AI service uses every read tool, including pod logs, and
+  the Permissions page says the switches are not in effect. The read-only tool server does
+  not enforce them.
 - **The safety floor is locked.** Deleting volumes, scaling a workload to zero and deleting
   a node always need a person, in every mode. The settings screen shows them as locked and
   no setting changes that.
 - **Manual mode holds every enabled fix** for approval; fixes switched off in Settings are
-  skipped. In auto mode only the fixes enabled in Settings run.
+  skipped. In auto mode only the fixes enabled in Settings run. Exceptions, all shown on
+  the Permissions page: `loosen_probes`, `suspend_cronjob` and `set_image_pull_secret` ask on
+  Slack in every mode, auto included, and `cleanup_failed_pod` runs only in auto mode (in
+  manual mode it does nothing and does not ask).
+- **Backend lists the actions; the frontend mirrors very little.** The Permissions page
+  takes each action's name, label and "always asks" flag from the API. It knows by name
+  only which action is auto-only (`AUTO_ONLY_ACTIONS` in `lib/permissions.ts`) and keeps
+  fallback descriptions; drift tests in `tests/permissions.test.ts` and
+  `tests/audit-events-drift.test.ts` read the Go sources so a new action or audit event
+  that the page does not know fails the tests.

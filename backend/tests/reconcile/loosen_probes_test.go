@@ -2,7 +2,6 @@
 package reconcile_test
 
 import (
-	"context"
 	"math"
 	"reflect"
 	"strings"
@@ -53,7 +52,6 @@ func TestLoosenProbes_AutoModeAsksOnSlackAndRunsNothing(t *testing.T) {
 }
 
 func TestLoosenProbes_ApproveRunsItOnceWithTheProposedChangeAndVerifiesIt(t *testing.T) {
-	ctx := context.Background()
 	h := newPolicyHarness(t, gate.ModeAuto)
 	h.diagnoseWith("g1", analyze.Diagnosis{
 		FailureMode: "ProbeFailure", RecommendedAction: analyze.ActionLoosenProbes, Confidence: 0.8,
@@ -62,8 +60,8 @@ func TestLoosenProbes_ApproveRunsItOnceWithTheProposedChangeAndVerifiesIt(t *tes
 	})
 	actionID := soleActionID(t, h)
 
-	h.r.ResumeAfterDecision(ctx, actionID, "alice", "approved")
-	h.r.ResumeAfterDecision(ctx, actionID, "alice", "approved") // a double click
+	h.decide(actionID, "alice", "approved")
+	h.decide(actionID, "alice", "approved") // a double click
 
 	if got := h.executed(); got != 1 {
 		t.Fatalf("an approved loosen_probes must run exactly once, got %d remediator calls", got)
@@ -84,11 +82,10 @@ func TestLoosenProbes_ApproveRunsItOnceWithTheProposedChangeAndVerifiesIt(t *tes
 }
 
 func TestLoosenProbes_DenyNeverRunsIt(t *testing.T) {
-	ctx := context.Background()
 	h := newPolicyHarness(t, gate.ModeAuto)
 	h.diagnose("g1", analyze.ActionLoosenProbes)
 
-	h.r.ResumeAfterDecision(ctx, soleActionID(t, h), "bob", "denied")
+	h.decide(soleActionID(t, h), "bob", "denied")
 
 	if got := h.executed(); got != 0 {
 		t.Fatalf("a denied loosen_probes must never run, got %d remediator calls", got)
@@ -111,7 +108,6 @@ func TestLoosenProbes_ManualModeAsksToo(t *testing.T) {
 
 // Approving after an admin switched the action off still runs nothing.
 func TestLoosenProbes_ApproveAfterItWasDisabledDoesNotRun(t *testing.T) {
-	ctx := context.Background()
 	h := newPolicyHarness(t, gate.ModeAuto)
 	holder := policy.NewHolder(policy.New(gate.ModeAuto, 5, policy.RemediationActions()))
 	h.r.SetPolicySource(holder)
@@ -119,7 +115,7 @@ func TestLoosenProbes_ApproveAfterItWasDisabledDoesNotRun(t *testing.T) {
 	actionID := soleActionID(t, h)
 
 	holder.Set(policy.New(gate.ModeAuto, 5, []string{analyze.ActionRestartPod}))
-	h.r.ResumeAfterDecision(ctx, actionID, "alice", "approved")
+	h.decide(actionID, "alice", "approved")
 
 	if got := h.executed(); got != 0 {
 		t.Fatalf("a disabled action must not run even when approved, got %d", got)
@@ -146,12 +142,11 @@ func TestLoosenProbes_MalformedParamsAbortWithoutExecuting(t *testing.T) {
 	}
 	for name, params := range cases {
 		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
 			h := newPolicyHarness(t, gate.ModeAuto)
 			h.diagnoseWith("g1", analyze.Diagnosis{FailureMode: "ProbeFailure", RecommendedAction: analyze.ActionLoosenProbes, Confidence: 0.8, ActionParams: params})
 			actionID := soleActionID(t, h)
 
-			h.r.ResumeAfterDecision(ctx, actionID, "alice", "approved")
+			h.decide(actionID, "alice", "approved")
 
 			if got := h.executed(); got != 0 {
 				t.Fatalf("malformed params must not reach the remediator, got %d calls: %+v", got, h.loosenCalls())

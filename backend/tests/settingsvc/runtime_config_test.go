@@ -24,7 +24,7 @@ func mustRuntime(t *testing.T, f *fixture) settingsvc.RuntimeConfig {
 // The per-pod tools plus the five cluster-state tools mcp-readonly-server
 // registers: a tool missing here is a tool ai/ silently filters out.
 var allReadTools = []string{
-	"get_pod_logs", "get_pod_events", "describe_pod", "describe_deployment",
+	"get_pod_logs", "get_pod_events", "describe_pod", "describe_deployment", "describe_cronjob", "list_pull_secret_candidates",
 	"cluster_overview", "list_namespaces", "list_pods", "list_deployments", "list_nodes",
 }
 
@@ -36,7 +36,7 @@ func TestRuntimeConfig_NothingStoredIsEmptyWithAllToolsEnabled(t *testing.T) {
 		t.Errorf("expected empty llm and langfuse, got %+v", rc)
 	}
 	if !reflect.DeepEqual(rc.EnabledReadTools, allReadTools) {
-		t.Errorf("enabled tools = %v, want all nine", rc.EnabledReadTools)
+		t.Errorf("enabled tools = %v, want all ten", rc.EnabledReadTools)
 	}
 	if !reflect.DeepEqual(rc.EnabledActions, policy.RemediationActions()) {
 		t.Errorf("enabled actions = %v, want every catalog action", rc.EnabledActions)

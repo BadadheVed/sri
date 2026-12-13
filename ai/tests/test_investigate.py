@@ -1,6 +1,7 @@
 import logging
 from datetime import datetime, timezone
-from unittest.mock import patch
+from threading import get_ident
+from unittest.mock import Mock, patch
 
 import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -10,6 +11,7 @@ from langchain_core.tools import StructuredTool
 from ai import investigate as investigate_module
 from ai.investigate import _parse_diagnosis, investigate
 from ai.models import PendingIncident, SignalPayload
+from ai.prompts import PromptClient
 from ai.usage import UsageMeter
 
 
@@ -127,13 +129,20 @@ def test_parse_diagnosis_rejects_a_valid_action_that_is_not_enabled():
 
 
 def test_parse_diagnosis_with_no_enabled_actions_only_ever_says_none():
-    for action in ("restart_pod", "scale_deployment", "patch_resources", "rollback_deployment", "rollout_restart", "loosen_probes"):
+    for action in (
+        "restart_pod", "scale_deployment", "patch_resources", "rollback_deployment", "rollout_restart", "loosen_probes",
+        "suspend_cronjob", "set_image_pull_secret", "cleanup_failed_pod",
+    ):
         assert _parse_diagnosis(_action_text(action), ()).recommended_action == "none", action
     assert _parse_diagnosis(_action_text("none"), ()).recommended_action == "none"
 
 
-def test_parse_diagnosis_without_an_enabled_list_accepts_every_known_action():
-    for action in ("restart_pod", "scale_deployment", "patch_resources", "rollback_deployment", "rollout_restart", "loosen_probes"):
+def test_parse_diagnosis_without_an_enabled_list_accepts_every_model_action():
+    # Every known action but the rule-only cleanup_failed_pod (see below).
+    for action in (
+        "restart_pod", "scale_deployment", "patch_resources", "rollback_deployment", "rollout_restart", "loosen_probes",
+        "suspend_cronjob", "set_image_pull_secret",
+    ):
         assert _parse_diagnosis(_action_text(action)).recommended_action == action, action
         assert _parse_diagnosis(_action_text(action), None).recommended_action == action, action
 
@@ -301,6 +310,25 @@ def _usage(input_tokens: int, output_tokens: int) -> dict:
 _ANSWER = '{"failure_mode": "BadConfig", "recommended_action": "none", "confidence": 0.7}'
 
 
+async def test_remote_prompt_lookup_runs_off_the_event_loop_thread():
+    event_loop_thread = get_ident()
+    compiled = [{"role": "user", "content": "Investigate with the remote prompt"}]
+    langfuse = Mock()
+
+    def get_prompt(*args, **kwargs):
+        assert get_ident() != event_loop_thread
+        return Mock(compile=Mock(return_value=compiled))
+
+    langfuse.get_prompt.side_effect = get_prompt
+    prompt_client = PromptClient(langfuse=langfuse, cache_ttl_seconds=60)
+    model = _ToolCallingModel(messages=iter([AIMessage(content=_ANSWER)]))
+
+    diagnosis = await investigate(_incident("CrashLoopBackOff"), model, [], prompt_client)
+
+    assert diagnosis.failure_mode == "BadConfig"
+    assert model.seen[0][0].content == compiled[0]["content"]
+
+
 def _describe_pod_tool(calls: list | None = None) -> StructuredTool:
     async def describe_pod(name: str) -> str:
         """Returns a pod summary."""
@@ -400,3 +428,158 @@ async def test_usage_is_still_logged_when_the_model_call_fails(caplog):
         with pytest.raises(RuntimeError):
             await investigate(_incident("ImagePullError"), Broken(messages=iter([])), [], None)
     assert "diagnosis_usage incident=incident-1 input_tokens=0 output_tokens=0 tool_calls=0" in caplog.text
+
+
+# --- suspend_cronjob and Job incidents ----------------------------------------
+
+
+@pytest.mark.parametrize("params", ['', ', "action_params": {}', ', "action_params": null'])
+def test_parse_diagnosis_accepts_suspend_cronjob_only_with_no_params(params):
+    text = f'{{"failure_mode": "JobFailed", "recommended_action": "suspend_cronjob"{params}, "confidence": 0.8}}'
+    diagnosis = _parse_diagnosis(text, ("suspend_cronjob",))
+    assert diagnosis.recommended_action == "suspend_cronjob"
+    assert diagnosis.action_params == {}
+
+
+@pytest.mark.parametrize("params", [
+    '{"cronjob": "other"}', '{"namespace": "kube-system"}', '{"name": "x"}', '[]', '"nightly"', '3',
+])
+def test_parse_diagnosis_clamps_suspend_cronjob_with_any_params_to_none(params):
+    # The CronJob is derived from the incident; a model that names one (or
+    # anything else) is not trusted with it, and the whole answer becomes none.
+    text = f'{{"failure_mode": "JobFailed", "recommended_action": "suspend_cronjob", "action_params": {params}, "confidence": 0.8}}'
+    diagnosis = _parse_diagnosis(text, ("suspend_cronjob",))
+    assert diagnosis.recommended_action == "none"
+    assert diagnosis.action_params == {}
+
+
+def _job_incident() -> PendingIncident:
+    now = datetime.now(timezone.utc)
+    return PendingIncident(
+        incident_id="incident-9", namespace="batch", kind="Job", name="nightly-1",
+        group_key="batch/CronJob/nightly",
+        signals=[SignalPayload(type="JobFailed", severity="warning", timestamp=now, raw="")],
+        first_seen=now, last_seen=now,
+    )
+
+
+async def _investigate_answering(incident: PendingIncident, answer: str, enabled=None) -> tuple:
+    seen: list[str] = []
+    real = investigate_module.get_investigation_messages
+
+    def spy(client, inc, tool_names, enabled_actions=None):
+        messages = real(client, inc, tool_names, enabled_actions)
+        seen.append(messages[0]["content"])
+        return messages
+
+    model = GenericFakeChatModel(messages=iter([AIMessage(content=answer)]))
+    with patch.object(investigate_module, "get_investigation_messages", spy):
+        diagnosis = await investigate(incident, model, tools=[], prompt_client=None, enabled_actions=enabled)
+    return diagnosis, seen[0]
+
+
+async def test_a_job_incident_is_offered_only_suspend_cronjob_and_none():
+    diagnosis, system = await _investigate_answering(
+        _job_incident(), '{"failure_mode": "JobFailed", "recommended_action": "suspend_cronjob", "confidence": 0.8}',
+    )
+    assert diagnosis.recommended_action == "suspend_cronjob"
+    assert '"suspend_cronjob" | "none"' in system
+    assert "restart_pod" not in system and "rollback_deployment" not in system
+
+
+async def test_a_job_incident_answer_with_a_pod_action_becomes_none():
+    for action in ("restart_pod", "scale_deployment", "rollback_deployment", "rollout_restart"):
+        diagnosis, _ = await _investigate_answering(
+            _job_incident(), f'{{"failure_mode": "JobFailed", "recommended_action": "{action}", "confidence": 0.9}}',
+        )
+        assert diagnosis.recommended_action == "none", action
+
+
+async def test_a_job_incident_with_suspend_cronjob_disabled_only_says_none():
+    diagnosis, system = await _investigate_answering(
+        _job_incident(), '{"failure_mode": "JobFailed", "recommended_action": "suspend_cronjob", "confidence": 0.8}',
+        enabled=("restart_pod", "rollout_restart"),
+    )
+    assert diagnosis.recommended_action == "none"
+    assert "suspend_cronjob" not in system
+
+
+async def test_a_pod_incident_answer_with_suspend_cronjob_becomes_none():
+    incident = _incident("CrashLoopBackOff")
+    diagnosis, system = await _investigate_answering(
+        incident, '{"failure_mode": "CrashLoopBackOff", "recommended_action": "suspend_cronjob", "confidence": 0.9}',
+    )
+    assert diagnosis.recommended_action == "none"
+    assert "suspend_cronjob" not in system
+
+
+# --- set_image_pull_secret ------------------------------------------------------
+
+
+@pytest.mark.parametrize("params", ['', ', "action_params": {}', ', "action_params": null'])
+def test_parse_diagnosis_accepts_set_image_pull_secret_only_with_no_params(params):
+    text = f'{{"failure_mode": "ImagePullError", "recommended_action": "set_image_pull_secret"{params}, "confidence": 0.8}}'
+    diagnosis = _parse_diagnosis(text, ("set_image_pull_secret",))
+    assert diagnosis.recommended_action == "set_image_pull_secret"
+    assert diagnosis.action_params == {}
+
+
+@pytest.mark.parametrize("params", [
+    '{"secret_name": "regcred"}', '{"deployment": "web"}', '[]', '"regcred"', '3',
+])
+def test_parse_diagnosis_clamps_set_image_pull_secret_with_any_params_to_none(params):
+    # A human picks the secret in Slack; a model that names one is not trusted.
+    text = f'{{"failure_mode": "ImagePullError", "recommended_action": "set_image_pull_secret", "action_params": {params}, "confidence": 0.8}}'
+    diagnosis = _parse_diagnosis(text, ("set_image_pull_secret",))
+    assert diagnosis.recommended_action == "none"
+    assert diagnosis.action_params == {}
+
+
+def _pull_incident(cause: str) -> PendingIncident:
+    now = datetime.now(timezone.utc)
+    return PendingIncident(
+        incident_id="incident-7", namespace="shop", kind="Pod", name="web-1",
+        group_key="shop/ReplicaSet/web-rs",
+        signals=[SignalPayload(type="ImagePullError", severity="warning", timestamp=now, raw="",
+                               labels={"pull_cause": cause})],
+        first_seen=now, last_seen=now,
+    )
+
+
+async def test_an_auth_pull_failure_may_get_set_image_pull_secret():
+    diagnosis, system = await _investigate_answering(
+        _pull_incident("auth"), '{"failure_mode": "ImagePullError", "recommended_action": "set_image_pull_secret", "confidence": 0.8}',
+    )
+    assert diagnosis.recommended_action == "set_image_pull_secret"
+    assert diagnosis.action_params == {}
+    assert '"set_image_pull_secret"' in system
+
+
+async def test_any_other_pull_failure_answering_set_image_pull_secret_becomes_none():
+    for cause in ("not_found", "unknown"):
+        diagnosis, system = await _investigate_answering(
+            _pull_incident(cause), '{"failure_mode": "ImagePullError", "recommended_action": "set_image_pull_secret", "confidence": 0.9}',
+        )
+        assert diagnosis.recommended_action == "none", cause
+        assert "set_image_pull_secret" not in system, cause
+
+
+# --- cleanup_failed_pod: rule-only, never the model's to choose -----------------------
+
+
+def test_validate_action_params_accepts_cleanup_failed_pod_only_with_no_params():
+    from ai.investigate import _validate_action_params
+
+    assert _validate_action_params("cleanup_failed_pod", {}) == {}
+    assert _validate_action_params("cleanup_failed_pod", None) == {}
+    for params in ({"pod": "web-1"}, {"namespace": "x"}, [], "web-1", 3):
+        assert _validate_action_params("cleanup_failed_pod", params) is None, params
+
+
+@pytest.mark.parametrize("enabled", [None, ("cleanup_failed_pod",), ("restart_pod", "cleanup_failed_pod")])
+def test_parse_diagnosis_never_accepts_cleanup_failed_pod_from_the_model(enabled):
+    # It is decided by a rule (PodEvicted); a model that names it is clamped to
+    # none, whatever is enabled.
+    diagnosis = _parse_diagnosis(_action_text("cleanup_failed_pod"), enabled)
+    assert diagnosis.recommended_action == "none"
+    assert diagnosis.action_params == {}

@@ -5,6 +5,7 @@ import {
   failureModeWords,
   formatAbsoluteTime,
   formatDuration,
+  humaniseOutcome,
   incidentDisplay,
 } from '@/lib/incident-state'
 import type { IncidentDetail, IncidentSummary } from '@/lib/types'
@@ -74,7 +75,7 @@ export function IncidentFacts({ incident }: { incident: IncidentSummary }) {
             '—'
           )}
         </Fact>
-        <Fact term="Outcome">{incident.outcome || '—'}</Fact>
+        <Fact term="Outcome">{incident.outcome ? humaniseOutcome(incident.outcome) : '—'}</Fact>
       </dl>
       <p className="mt-3 text-sm text-muted">
         SAGE does not store the diagnosis confidence or the exact fix parameters yet.

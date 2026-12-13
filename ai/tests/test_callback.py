@@ -44,3 +44,23 @@ async def test_post_diagnosis_raises_on_error_response():
                 Diagnosis(failure_mode="X", recommended_action="none", confidence=0.1),
                 client=client,
             )
+
+
+async def test_post_diagnosis_builds_its_own_client_with_the_configured_timeout(monkeypatch):
+    # The backend answers only after execute + verify, so the client's timeout
+    # comes from settings (130 s by default), not a hard-coded 10 s. No network.
+    created = []
+    real_client = httpx.AsyncClient
+
+    class RecordingClient(real_client):
+        def __init__(self, *args, **kwargs):
+            created.append(kwargs.get("timeout"))
+            super().__init__(transport=httpx.MockTransport(lambda request: httpx.Response(200)), **kwargs)
+
+    monkeypatch.setattr("ai.callback.httpx.AsyncClient", RecordingClient)
+    diagnosis = Diagnosis(failure_mode="X", recommended_action="none", confidence=0.1)
+
+    await post_diagnosis(_settings(), "incident-1", diagnosis)
+    await post_diagnosis(_settings().model_copy(update={"callback_timeout_seconds": 200.0}), "incident-1", diagnosis)
+
+    assert created == [130.0, 200.0]

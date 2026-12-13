@@ -33,6 +33,10 @@ type PermissionsSettings struct {
 	Actions     []ActionPermission   `json:"actions"`
 	ReadTools   []ReadToolPermission `json:"read_tools"`
 	SafetyFloor []string             `json:"safety_floor"`
+	// ReadToolsEnforced is false when no runtime-config token is configured:
+	// ai/ then never fetches the permissions, so the read-tool switches change
+	// nothing (the action switches are enforced by the backend either way).
+	ReadToolsEnforced bool `json:"read_tools_enforced"`
 }
 
 func (s *Service) Permissions(ctx context.Context) (PermissionsSettings, error) {
@@ -40,7 +44,9 @@ func (s *Service) Permissions(ctx context.Context) (PermissionsSettings, error) 
 	if err != nil {
 		return PermissionsSettings{}, err
 	}
-	return permissionsSettings(st), nil
+	out := permissionsSettings(st)
+	out.ReadToolsEnforced = s.env.RuntimeConfigToken
+	return out, nil
 }
 
 func permissionsSettings(st state) PermissionsSettings {
@@ -55,6 +61,10 @@ func permissionsSettings(st state) PermissionsSettings {
 			eff = EffectiveApproval
 			if !gate.Evaluate(name, mode).RequiresApproval {
 				eff = EffectiveAuto
+			} else if spec.NeedsEvictedPod {
+				// Never asks a human (one question per evicted pod would be the
+				// noise it removes): outside auto mode it neither runs nor waits.
+				eff = EffectiveDisabled
 			}
 		}
 		out.Actions = append(out.Actions, ActionPermission{Name: name, Label: spec.Label, Enabled: enabled[name], Effective: eff, ApprovalOnly: spec.ApprovalOnly})

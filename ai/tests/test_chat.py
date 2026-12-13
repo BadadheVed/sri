@@ -1,6 +1,8 @@
 import asyncio
 import json
 import logging
+import re
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -18,9 +20,17 @@ from ai.settings import Settings
 # server publishes (the chat must never see the second list, nor get_pod_logs).
 READONLY_TOOLS = (
     "cluster_overview", "list_namespaces", "list_pods", "list_deployments", "list_nodes",
-    "describe_pod", "get_pod_events", "describe_deployment", "get_pod_logs",
+    "describe_pod", "get_pod_events", "describe_deployment", "describe_cronjob", "get_pod_logs",
+    "list_pull_secret_candidates",
 )
-EXECUTE_TOOLS = ("restart_pod", "scale_deployment", "patch_resources", "rollback_deployment", "rollout_restart", "loosen_probes")
+EXECUTE_TOOLS = (
+    "restart_pod", "scale_deployment", "patch_resources", "rollback_deployment", "rollout_restart", "loosen_probes",
+    "suspend_cronjob", "set_image_pull_secret", "cleanup_failed_pod",
+)
+# Read tools the chat must never get: pod logs (sensitive) and the pull secret
+# names (only useful to the set_image_pull_secret approval flow).
+NOT_IN_CHAT = frozenset({"get_pod_logs", "list_pull_secret_candidates"})
+_BACKEND = Path(__file__).resolve().parents[2] / "backend" / "cmd"
 
 
 class _Model(GenericFakeChatModel):
@@ -84,12 +94,28 @@ class _Runtime:
 def test_the_chat_tool_allowlist_is_exactly_the_metadata_tools():
     assert CHAT_TOOLS == frozenset({
         "cluster_overview", "list_namespaces", "list_pods", "list_deployments", "list_nodes",
-        "describe_pod", "get_pod_events", "describe_deployment",
+        "describe_pod", "get_pod_events", "describe_deployment", "describe_cronjob",
     })
+
+
+def _registered_tools(server: str) -> set[str]:
+    source = (_BACKEND / server / "main.go").read_text()
+    return set(re.findall(r'mcp\.AddTool\(server, &mcp\.Tool\{\s*Name:\s*"([a-z_]+)"', source))
+
+
+def test_every_read_tool_is_either_chat_allowed_or_explicitly_not():
+    if not _BACKEND.exists():
+        pytest.skip("backend/ is not checked out")
+    readonly = _registered_tools("mcp-readonly-server")
+    assert readonly == set(READONLY_TOOLS)
+    assert _registered_tools("mcp-execute-server") == set(EXECUTE_TOOLS)
+    assert CHAT_TOOLS | NOT_IN_CHAT == readonly
+    assert not CHAT_TOOLS & NOT_IN_CHAT
 
 
 def test_the_allowlist_has_no_logs_tool_and_no_execute_or_mutating_name():
     assert "get_pod_logs" not in CHAT_TOOLS
+    assert "list_pull_secret_candidates" not in CHAT_TOOLS
     assert not CHAT_TOOLS & set(EXECUTE_TOOLS)
     assert not CHAT_TOOLS & set(KNOWN_ACTIONS)
     for name in CHAT_TOOLS:  # a read tool by name: nothing that sounds like a write
@@ -303,8 +329,19 @@ async def test_a_slow_model_is_a_timeout_error():
     assert reply == {"reply": "", "tool_calls": [], "error": "timeout"}
 
 
-def test_the_overall_timeout_is_sixty_seconds():
-    assert chat_module.TIMEOUT_SECONDS == 60
+CHAT_GO = Path(__file__).resolve().parents[2] / "backend" / "internal" / "chat" / "chat.go"
+
+
+def test_the_overall_timeout_is_fifty_seconds():
+    assert chat_module.TIMEOUT_SECONDS == 50
+
+
+@pytest.mark.skipif(not CHAT_GO.exists(), reason="backend source is not part of this checkout")
+def test_the_overall_timeout_is_shorter_than_the_backends():
+    # With equal budgets the backend's generic chat_timeout always won the race,
+    # and ai/'s own "timeout" reply was dropped while it was still spending.
+    backend_seconds = int(re.search(r"^\s*Timeout\s*=\s*(\d+)\s*\*\s*time\.Second", CHAT_GO.read_text(), re.MULTILINE).group(1))
+    assert chat_module.TIMEOUT_SECONDS < backend_seconds
 
 
 async def test_a_model_failure_is_model_unavailable_and_does_not_raise(caplog):
@@ -488,15 +525,21 @@ async def test_requests_beyond_the_concurrency_cap_are_refused_at_once_as_intern
 
     async def hold(*args, **kwargs):
         cb = nc.subscriptions[0]["cb"]
-        held = [_Msg(ASK) for _ in range(chat_module.MAX_CONCURRENT)]
+        replies: asyncio.Queue[bytes] = asyncio.Queue()
+        held = [_Msg(ASK, respond=AsyncMock(side_effect=replies.put)) for _ in range(chat_module.MAX_CONCURRENT)]
         for m in held:
             await cb(m)
         extra = _Msg(ASK)
-        await cb(extra)
-        assert json.loads(extra.respond.await_args.args[0])["error"] == "internal"  # refused without waiting
-        gate.set()
-        await asyncio.sleep(0.2)
+        try:
+            await cb(extra)
+            assert json.loads(extra.respond.await_args.args[0])["error"] == "internal"  # refused without waiting
+        finally:
+            gate.set()
+        async with asyncio.timeout(5):
+            for _ in held:
+                await replies.get()
         for m in held:
+            m.respond.assert_awaited_once()
             assert json.loads(m.respond.await_args.args[0])["error"] is None
         raise asyncio.CancelledError
 

@@ -13,7 +13,8 @@ LLM_KEY = "sk-test-LLMKEY-aaaa1111"
 LF_SECRET = "sk-lf-test-LFSECRET-bbbb2222"
 
 ALL_TOOLS = [
-    "get_pod_logs", "get_pod_events", "describe_pod", "describe_deployment",
+    "get_pod_logs", "get_pod_events", "describe_pod", "describe_deployment", "describe_cronjob",
+    "list_pull_secret_candidates",
     # the cluster-state tools mcp-readonly-server registers
     "cluster_overview", "list_namespaces", "list_pods", "list_deployments", "list_nodes",
 ]

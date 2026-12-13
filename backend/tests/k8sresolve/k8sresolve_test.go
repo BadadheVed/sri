@@ -2,10 +2,12 @@ package k8sresolve_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -46,6 +48,38 @@ func TestOwningDeployment_ErrorsWhenPodHasNoReplicaSetOwner(t *testing.T) {
 	}
 }
 
+// A workload that simply is not Deployment-managed is a structural answer
+// (ErrNotDeploymentManaged), told apart from an API failure, which is not.
+func TestOwningDeployment_StructuralNoIsTypedAndAPIErrorsAreNot(t *testing.T) {
+	ctx := context.Background()
+	bare := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bare", Namespace: "default"}}
+	stsPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "db-0", Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{{Kind: "StatefulSet", Name: "db"}}}}
+	orphanRSPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "x-1", Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "x"}}}}
+	orphanRS := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "default"}}
+	clientset := fake.NewSimpleClientset(bare, stsPod, orphanRSPod, orphanRS)
+
+	for _, pod := range []string{"bare", "db-0", "x-1"} {
+		_, err := k8sresolve.OwningDeployment(ctx, clientset, "default", pod)
+		if !errors.Is(err, k8sresolve.ErrNotDeploymentManaged) {
+			t.Errorf("pod %s: err = %v, want ErrNotDeploymentManaged", pod, err)
+		}
+	}
+	// Pod gone and ReplicaSet gone are lookups that failed, not structural answers.
+	missingRSPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "y-1", Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "gone"}}}}
+	if _, err := clientset.CoreV1().Pods("default").Create(ctx, missingRSPod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, pod := range []string{"no-such-pod", "y-1"} {
+		_, err := k8sresolve.OwningDeployment(ctx, clientset, "default", pod)
+		if err == nil || errors.Is(err, k8sresolve.ErrNotDeploymentManaged) {
+			t.Errorf("pod %s: err = %v, want a non-structural error", pod, err)
+		}
+	}
+}
+
 func TestRevision_ParsesAnnotation(t *testing.T) {
 	rev, err := k8sresolve.Revision(map[string]string{k8sresolve.RevisionAnnotation: "3"})
 	if err != nil {
@@ -72,5 +106,48 @@ func TestOwnedBy_MatchesOnUIDNotName(t *testing.T) {
 	}
 	if k8sresolve.OwnedBy(refs, types.UID("different-uid")) {
 		t.Error("expected OwnedBy to reject a different UID")
+	}
+}
+
+func TestOwningCronJob_ReturnsTheCronJobThatOwnsTheJob(t *testing.T) {
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+		Name: "nightly-29012345", Namespace: "batch",
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "CronJob", Name: "nightly", UID: "cj-uid-1"}},
+	}}
+	clientset := fake.NewSimpleClientset(job)
+
+	name, err := k8sresolve.OwningCronJob(context.Background(), clientset, "batch", "nightly-29012345")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if name != "nightly" {
+		t.Errorf("expected cronjob name %q, got %q", "nightly", name)
+	}
+}
+
+func TestOwningCronJob_ReturnsEmptyForAJobWithNoCronJobOwner(t *testing.T) {
+	// A Job created by hand (or by some other controller) is a normal case,
+	// not an error: the caller groups on the Job itself.
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+		Name: "migrate-1", Namespace: "batch",
+		OwnerReferences: []metav1.OwnerReference{{Kind: "SomethingElse", Name: "x"}},
+	}}
+	clientset := fake.NewSimpleClientset(job)
+
+	name, err := k8sresolve.OwningCronJob(context.Background(), clientset, "batch", "migrate-1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if name != "" {
+		t.Errorf("expected no cronjob name, got %q", name)
+	}
+}
+
+func TestOwningCronJob_ErrorsWhenJobMissing(t *testing.T) {
+	clientset := fake.NewSimpleClientset()
+
+	_, err := k8sresolve.OwningCronJob(context.Background(), clientset, "batch", "gone-1")
+	if err == nil || !strings.Contains(err.Error(), "get job") {
+		t.Fatalf("expected a get-job error, got %v", err)
 	}
 }

@@ -33,6 +33,25 @@ rules:
   - apiGroups: ["apps"]
     resources: ["deployments"]
     verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    # get only: a Job's BackoffLimitExceeded event is resolved to its owning
+    # CronJob for the incident group key (k8sresolve.OwningCronJob).
+    verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]
+    # get only: after suspend_cronjob, reconcile reads spec.suspend back
+    # (verify.CheckCronJobSuspended) with this identity, not the executor's.
+    verbs: ["get"]
+  # set_image_pull_secret's Slack dropdown: resolve the pod's Deployment
+  # (pod -> ReplicaSet -> Deployment) and list the imagePullSecrets NAMES Pods
+  # (listed above) and ServiceAccounts in the namespace use. Never secrets.
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get", "list"]
   - apiGroups: [""]
     resources: ["services", "namespaces"]
     verbs: ["get", "list", "watch"]

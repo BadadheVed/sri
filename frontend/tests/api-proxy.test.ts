@@ -3,6 +3,7 @@ import { DELETE, GET, PATCH, POST, PUT } from "../app/api/[...path]/route";
 
 const BACKEND = "http://backend.test:9000";
 const ORIGINAL_BACKEND_URL = process.env.BACKEND_URL;
+const ORIGINAL_TRUST_FORWARDED_FOR = process.env.TRUST_FORWARDED_FOR;
 
 const fetchMock = jest.fn();
 
@@ -12,6 +13,7 @@ function upstream(body: BodyInit | null, init: ResponseInit = {}): Response {
 
 beforeEach(() => {
   process.env.BACKEND_URL = BACKEND;
+  delete process.env.TRUST_FORWARDED_FOR;
   fetchMock.mockReset();
   fetchMock.mockImplementation(async () =>
     upstream('{"ok":true}', { status: 200, headers: { "content-type": "application/json" } }),
@@ -23,6 +25,8 @@ afterEach(() => {
   jest.restoreAllMocks();
   if (ORIGINAL_BACKEND_URL === undefined) delete process.env.BACKEND_URL;
   else process.env.BACKEND_URL = ORIGINAL_BACKEND_URL;
+  if (ORIGINAL_TRUST_FORWARDED_FOR === undefined) delete process.env.TRUST_FORWARDED_FOR;
+  else process.env.TRUST_FORWARDED_FOR = ORIGINAL_TRUST_FORWARDED_FOR;
 });
 
 type Handler = typeof GET;
@@ -241,9 +245,9 @@ describe("request headers", () => {
     expect(sent.get("origin")).toBe("http://localhost:3000");
     expect(sent.get("user-agent")).toBe("jest");
     expect(sent.get("accept-language")).toBe("en-IN");
-    expect(sent.get("x-forwarded-for")).toBe("203.0.113.9");
 
     for (const name of [
+      "x-forwarded-for",
       "authorization",
       "proxy-authorization",
       "proxy-connection",
@@ -259,6 +263,55 @@ describe("request headers", () => {
     ]) {
       expect(sent.has(name)).toBe(false);
     }
+  });
+
+  describe("x-forwarded-for (TRUST_FORWARDED_FOR)", () => {
+    // The backend keys its per-IP login limit on this header, so a client that
+    // can choose it can dodge the limit. It is only passed on when the
+    // operator says a trusted proxy in front of the frontend wrote it.
+    const spoofed = { "x-forwarded-for": "203.0.113.9" };
+
+    it("is dropped when TRUST_FORWARDED_FOR is unset", async () => {
+      await call(POST, "http://localhost:3000/api/auth/login", { method: "POST", body: "{}", headers: spoofed });
+      expect(fetchedHeaders().has("x-forwarded-for")).toBe(false);
+    });
+
+    it.each(["false", "", "1", "yes", "TRUE", " true"])("is dropped when TRUST_FORWARDED_FOR is %j", async (value) => {
+      process.env.TRUST_FORWARDED_FOR = value;
+      await call(GET, "http://localhost:3000/api/auth/me", { headers: spoofed });
+      expect(fetchedHeaders().has("x-forwarded-for")).toBe(false);
+    });
+
+    it("is forwarded unchanged when TRUST_FORWARDED_FOR is true", async () => {
+      process.env.TRUST_FORWARDED_FOR = "true";
+      await call(POST, "http://localhost:3000/api/auth/login", {
+        method: "POST",
+        body: "{}",
+        headers: { "x-forwarded-for": "198.51.100.7, 203.0.113.9" },
+      });
+      expect(fetchedHeaders().get("x-forwarded-for")).toBe("198.51.100.7, 203.0.113.9");
+    });
+
+    it("is read on each request, so changing it needs no restart", async () => {
+      process.env.TRUST_FORWARDED_FOR = "true";
+      await call(GET, "http://localhost:3000/api/auth/me", { headers: spoofed });
+      expect(fetchedHeaders().get("x-forwarded-for")).toBe("203.0.113.9");
+
+      fetchMock.mockClear();
+      process.env.TRUST_FORWARDED_FOR = "false";
+      await call(GET, "http://localhost:3000/api/auth/me", { headers: spoofed });
+      expect(fetchedHeaders().has("x-forwarded-for")).toBe(false);
+    });
+
+    it("still forwards the other allowlisted headers when it is true", async () => {
+      process.env.TRUST_FORWARDED_FOR = "true";
+      await call(GET, "http://localhost:3000/api/auth/me", {
+        headers: { ...spoofed, cookie: "sage_session=abc", authorization: "Bearer stolen" },
+      });
+      const sent = fetchedHeaders();
+      expect(sent.get("cookie")).toBe("sage_session=abc");
+      expect(sent.has("authorization")).toBe(false);
+    });
   });
 
   it("never sets host from the incoming request", async () => {

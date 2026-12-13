@@ -40,8 +40,12 @@ type countingRestarter struct {
 	rolledBack     map[string]int
 	rolloutRestart map[string]int
 	loosened       []loosenCall
-	deploymentName string // returned by every Deployment-targeting method; settable per test, empty is a valid default
-	failWith       error  // when non-nil, every Deployment-targeting method returns this error instead
+	suspended      []string                    // "namespace/jobName" per SuspendCronJob call
+	pullSecrets    []string                    // "namespace/deployment/secret" per SetImagePullSecret call
+	cleaned        []string                    // "namespace/pod" per CleanupFailedPod call
+	onCleanup      func(namespace, pod string) // runs inside CleanupFailedPod, before it returns
+	deploymentName string                      // returned by every Deployment-targeting method; settable per test, empty is a valid default
+	failWith       error                       // when non-nil, every Deployment-targeting method returns this error instead
 }
 
 type patchCall struct{ MemoryLimit, CPULimit string }
@@ -125,6 +129,44 @@ func (c *countingRestarter) LoosenProbes(_ context.Context, namespace, podName, 
 	defer c.mu.Unlock()
 	c.loosened = append(c.loosened, loosenCall{Namespace: namespace, Pod: podName, Probe: probe, Changes: changes})
 	return c.deploymentName, nil
+}
+
+// SuspendCronJob returns "nightly", the CronJob suspend_cronjob_test.go seeds.
+func (c *countingRestarter) SuspendCronJob(_ context.Context, namespace, jobName string) (string, error) {
+	if c.failWith != nil {
+		return "", c.failWith
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.suspended = append(c.suspended, namespace+"/"+jobName)
+	return "nightly", nil
+}
+
+func (c *countingRestarter) SetImagePullSecret(_ context.Context, namespace, deployment, secretName string) error {
+	if c.failWith != nil {
+		return c.failWith
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pullSecrets = append(c.pullSecrets, namespace+"/"+deployment+"/"+secretName)
+	return nil
+}
+
+func (c *countingRestarter) CleanupFailedPod(_ context.Context, namespace, podName string) error {
+	c.mu.Lock()
+	hook := c.onCleanup
+	failWith := c.failWith
+	if failWith == nil {
+		c.cleaned = append(c.cleaned, namespace+"/"+podName)
+	}
+	c.mu.Unlock()
+	if failWith != nil {
+		return failWith
+	}
+	if hook != nil {
+		hook(namespace, podName)
+	}
+	return nil
 }
 
 // fakePublisher is a test-local reconcile.IncidentPublisher. Real NATS

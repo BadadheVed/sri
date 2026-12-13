@@ -28,7 +28,7 @@ CHAT_QUEUE = "ai-chat"
 # admin's switches, never instead of them.
 CHAT_TOOLS = frozenset({
     "cluster_overview", "list_namespaces", "list_pods", "list_deployments", "list_nodes",
-    "describe_pod", "get_pod_events", "describe_deployment",
+    "describe_pod", "get_pod_events", "describe_deployment", "describe_cronjob",
 })
 # With none of these left (a permissions row saved before they existed has them
 # off) the chat has nothing to list, so it says so instead of guessing.
@@ -36,7 +36,10 @@ _LIST_TOOLS = frozenset({"cluster_overview", "list_namespaces", "list_pods", "li
 
 MAX_MESSAGES = 20
 MAX_CONTENT = 4000
-TIMEOUT_SECONDS = 60
+# Shorter than the backend's chat timeout (backend/internal/chat, 60 s) on
+# purpose: with equal budgets the backend's generic "chat_timeout" always won the
+# race and this module's own "timeout" reply was dropped while it kept spending.
+TIMEOUT_SECONDS = 50
 # Five tool rounds and then the answer (a round is a model step and a tool step;
 # measured on the installed LangGraph). 12 would do the same, but there
 # LangGraph's react agent can end a runaway loop with its own canned "Sorry, need

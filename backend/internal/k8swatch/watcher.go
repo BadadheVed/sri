@@ -13,6 +13,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 
+	"sre-platform/backend/internal/k8sresolve"
 	"sre-platform/backend/internal/signal"
 )
 
@@ -30,6 +31,46 @@ import (
 var knownReasons = map[string]string{
 	"FailedScheduling": "SchedulingFailed",
 	"Unhealthy":        "ProbeFailure",
+	// The kubelet evicted the pod under node pressure. ai/ answers this with a
+	// rule only (diagnose.RULE_ONLY_MODES): a pressure storm evicts dozens of
+	// pods at once and must not become dozens of paid model calls.
+	"Evicted": "PodEvicted",
+}
+
+// jobBackoffLimitExceeded is the Job controller's reason when a Job has run
+// out of retries. It is the only reason taken from an Event about a Job; every
+// other reason in knownReasons is about a Pod.
+const jobBackoffLimitExceeded = "BackoffLimitExceeded"
+
+// pullAuthPhrases and pullNotFoundPhrases classify an image pull failure.
+// Auth is checked first and wins: Docker Hub answers a private repository it
+// will not reveal with "pull access denied, repository does not exist or may
+// require authorization", and the fix for that is credentials. There is no
+// bare "denied": node-side errors such as "mkdir ...: permission denied" while
+// unpacking a layer are not registry auth failures.
+var (
+	pullAuthPhrases = []string{
+		"pull access denied", "requested access to the resource is denied", "access denied",
+		"unauthorized", "authentication required", "403 forbidden", "no basic auth credentials",
+	}
+	pullNotFoundPhrases = []string{"manifest unknown", "not found", "name unknown", "repository does not exist"}
+)
+
+// ImagePullCause reads a kubelet image pull message and returns "auth",
+// "not_found" or "unknown". Case-insensitive; auth wins when both match.
+func ImagePullCause(message string) string {
+	m := strings.ToLower(message)
+	for _, p := range pullAuthPhrases {
+		if strings.Contains(m, p) {
+			return "auth"
+		}
+	}
+	for _, p := range pullNotFoundPhrases {
+		if strings.Contains(m, p) {
+			return "not_found"
+		}
+	}
+	return "unknown"
 }
 
 type Watcher struct {
@@ -83,10 +124,14 @@ func (w *Watcher) HandleAddEvent(obj any) {
 			failureMode, known = "CrashLoopBackOff", true
 		}
 	}
-	if !known || ev.InvolvedObject.Kind != "Pod" {
+	if w.selfNamespace != "" && ev.InvolvedObject.Namespace == w.selfNamespace {
 		return
 	}
-	if w.selfNamespace != "" && ev.InvolvedObject.Namespace == w.selfNamespace {
+	if ev.InvolvedObject.Kind == "Job" && ev.Reason == jobBackoffLimitExceeded {
+		w.handleJobFailed(ev)
+		return
+	}
+	if !known || ev.InvolvedObject.Kind != "Pod" {
 		return
 	}
 
@@ -94,7 +139,9 @@ func (w *Watcher) HandleAddEvent(obj any) {
 	groupKey := ev.InvolvedObject.Namespace + "/" + ev.InvolvedObject.Kind + "/" + ev.InvolvedObject.Name
 	pod, err := w.clientset.CoreV1().Pods(ev.InvolvedObject.Namespace).Get(context.Background(), ev.InvolvedObject.Name, metav1.GetOptions{})
 	if err == nil {
-		labels = pod.Labels
+		for k, v := range pod.Labels {
+			labels[k] = v
+		}
 		// A ReplicaSet-managed pod gets deleted and recreated under a brand
 		// new name every time it's remediated, so grouping restart attempts
 		// by pod name would never actually catch a repeatedly-failing
@@ -108,6 +155,34 @@ func (w *Watcher) HandleAddEvent(obj any) {
 		slog.Warn("failed to fetch pod labels, continuing without them", "namespace", ev.InvolvedObject.Namespace, "name", ev.InvolvedObject.Name, "error", err)
 	}
 
+	if failureMode == "ImagePullError" {
+		labels[signal.LabelPullCause] = ImagePullCause(ev.Message)
+	}
+
+	w.emit(ev, failureMode, labels, groupKey)
+}
+
+// handleJobFailed turns a Job's BackoffLimitExceeded into a JobFailed signal.
+// A CronJob creates a new Job (new name) every run, so the group key is the
+// owning CronJob when there is one, else the Job itself. The labels carry the
+// names a later suspend_cronjob action needs; they are not the Job's labels.
+func (w *Watcher) handleJobFailed(ev *corev1.Event) {
+	namespace, jobName := ev.InvolvedObject.Namespace, ev.InvolvedObject.Name
+	labels := map[string]string{signal.LabelJobName: jobName}
+	groupKey := namespace + "/Job/" + jobName
+	cronJob, err := k8sresolve.OwningCronJob(context.Background(), w.clientset, namespace, jobName)
+	if err != nil {
+		// The Job may already be gone (ttlSecondsAfterFinished); still a
+		// failure worth reporting, grouped on the Job name.
+		slog.Warn("failed to resolve the job's cronjob, grouping on the job", "namespace", namespace, "name", jobName, "error", err)
+	} else if cronJob != "" {
+		labels[signal.LabelCronJobName] = cronJob
+		groupKey = namespace + "/CronJob/" + cronJob
+	}
+	w.emit(ev, "JobFailed", labels, groupKey)
+}
+
+func (w *Watcher) emit(ev *corev1.Event, failureMode string, labels map[string]string, groupKey string) {
 	slog.Info("signal detected", "source", signal.SourceK8sEvent, "failure_mode", failureMode, "namespace", ev.InvolvedObject.Namespace, "kind", ev.InvolvedObject.Kind, "name", ev.InvolvedObject.Name, "group_key", groupKey)
 
 	w.onSignal(signal.Signal{

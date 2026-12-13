@@ -21,7 +21,7 @@ type routerOpts struct {
 	runtimeConfig      http.Handler
 	runtimeConfigToken string
 
-	approvalDecision slackapproval.DecisionFunc
+	approvalDecider slackapproval.Decider
 }
 
 // RouterOption adds an optional route group to NewRouter. Options exist so
@@ -59,17 +59,22 @@ func WithRuntimeConfig(h http.Handler, token string) RouterOption {
 	}
 }
 
-// WithApprovalDecisionHandler has /slack/interactions call fn, in the
-// background, for every approve/deny decision it has recorded. The reconciler's
-// ResumeAfterDecision goes here, so that "Approve" in Slack runs the action.
-// Without it the route only records decisions.
-func WithApprovalDecisionHandler(fn slackapproval.DecisionFunc) RouterOption {
-	return func(o *routerOpts) { o.approvalDecision = fn }
+// WithApprovalDecider has /slack/interactions hand every Approve/Deny click to
+// d. The reconciler goes here: its Decide settles the click against the durable
+// approval and, for the one winning Approve, runs the action. Without it the
+// route still verifies the signature but then answers 503, since nothing could
+// record or run the decision.
+func WithApprovalDecider(d slackapproval.Decider) RouterOption {
+	return func(o *routerOpts) { o.approvalDecider = d }
 }
 
 // NewRouter builds backend/'s entire HTTP surface, grouped by prefix, so
 // main.go never defines a route directly. New route groups attach here.
-func NewRouter(slackClient *slackapproval.Client, s store.Store, diagnosisReceiver DiagnosisReceiver, diagnosisCallbackToken string, metricsHub *MetricsHub, mcpReadonlyToken string, topologyHub *topology.Hub, topologyWSToken string, opts ...RouterOption) http.Handler {
+//
+// The store parameter is no longer used: approvals are decided through the
+// Decider (WithApprovalDecider), not by writing to the store from here. It stays
+// so the many call sites do not change.
+func NewRouter(slackClient *slackapproval.Client, _ store.Store, diagnosisReceiver DiagnosisReceiver, diagnosisCallbackToken string, metricsHub *MetricsHub, mcpReadonlyToken string, topologyHub *topology.Hub, topologyWSToken string, opts ...RouterOption) http.Handler {
 	var o routerOpts
 	for _, opt := range opts {
 		opt(&o)
@@ -81,7 +86,7 @@ func NewRouter(slackClient *slackapproval.Client, s store.Store, diagnosisReceiv
 	})
 
 	r.Route("/slack", func(r chi.Router) {
-		r.Post("/interactions", slackClient.InteractionHandler(s, o.approvalDecision))
+		r.Post("/interactions", slackClient.InteractionHandler(o.approvalDecider))
 	})
 
 	// /internal is called by ai/ only, never by an external client — bearer

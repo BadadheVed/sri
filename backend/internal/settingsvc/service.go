@@ -55,9 +55,12 @@ type Defaults struct {
 
 // EnvPresence says which secrets exist in the environment, so the status can
 // report source "env". SlackChannel is the env fallback channel.
+// RuntimeConfigToken says RUNTIME_CONFIG_TOKEN is set: only then does the
+// backend serve /internal/runtime-config, the one way ai/ learns which read
+// tools an admin switched off.
 type EnvPresence struct {
-	LLMKey, SlackBotToken, SlackSigningSecret, LangfuseSecret bool
-	SlackChannel                                              string
+	LLMKey, SlackBotToken, SlackSigningSecret, LangfuseSecret, RuntimeConfigToken bool
+	SlackChannel                                                                  string
 }
 
 // SlackEnv carries the environment values SlackEffective falls back to.

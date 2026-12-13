@@ -107,6 +107,24 @@ describe('Permissions page', () => {
     expect(screen.getByText('In auto mode SAGE will run no fixes.')).toBeInTheDocument()
   })
 
+  test('passes read_tools_enforced=false down, so the page can say the switches do nothing', async () => {
+    answer({ '/settings/remediation': remediation, '/settings/permissions': { ...permissions, read_tools_enforced: false } })
+    await show(PermissionsPage())
+    expect(screen.getByText(/These switches are not in effect on this install/)).toBeInTheDocument()
+  })
+
+  test('shows no warning when read_tools_enforced is true or missing', async () => {
+    answer({ '/settings/remediation': remediation, '/settings/permissions': { ...permissions, read_tools_enforced: true } })
+    await show(PermissionsPage())
+    expect(screen.queryByText(/not in effect on this install/)).not.toBeInTheDocument()
+  })
+
+  test('shows no warning from an older backend that sends no read_tools_enforced', async () => {
+    answer({ '/settings/remediation': remediation, '/settings/permissions': permissions })
+    await show(PermissionsPage())
+    expect(screen.queryByText(/not in effect on this install/)).not.toBeInTheDocument()
+  })
+
   test('says so when the backend fails', async () => {
     answer({ '/settings/remediation': remediation, '/settings/permissions': new ApiError(500, 'internal', 'x') })
     await show(PermissionsPage())

@@ -15,9 +15,10 @@ import (
 // countingProvider records NodesIn calls per namespace so tests can prove
 // the hub builds once per distinct set and never builds unsubscribed ones.
 type countingProvider struct {
-	mu    sync.Mutex
-	nodes map[string][]topology.Node
-	calls map[string]int
+	mu             sync.Mutex
+	nodes          map[string][]topology.Node
+	calls          map[string]int
+	namespaceCalls int
 }
 
 func newCountingProvider() *countingProvider {
@@ -32,6 +33,9 @@ func newCountingProvider() *countingProvider {
 }
 
 func (p *countingProvider) Namespaces() []topology.NamespaceInfo {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.namespaceCalls++
 	return []topology.NamespaceInfo{{Name: "data", Services: 1}, {Name: "other", Services: 1}, {Name: "shop", Services: 2}}
 }
 
@@ -124,11 +128,17 @@ func TestHub_NamespacesFrameItemsIsEmptyArrayNotNull(t *testing.T) {
 	}
 }
 
-func TestHub_SubscribeRepliesImmediatelyWithLatestRates(t *testing.T) {
-	h := topology.NewHub(newCountingProvider())
+func TestHub_PublishWithoutClientsKeepsRatesWithoutBuildingFrames(t *testing.T) {
+	provider := newCountingProvider()
+	h := topology.NewHub(provider)
 	h.Publish(rate("shop", "web", "shop", "api", 5))
+	if provider.namespaceCalls != 0 {
+		t.Fatalf("Publish listed namespaces %d times without clients", provider.namespaceCalls)
+	}
 	c := h.Register()
-	recv(t, c) // namespaces
+	if f := recv(t, c); f.Type != "namespaces" || len(f.Items) != 3 {
+		t.Fatalf("first frame = %+v, want current namespaces", f)
+	}
 	if err := h.Subscribe(c, []string{"shop"}); err != nil {
 		t.Fatal(err)
 	}

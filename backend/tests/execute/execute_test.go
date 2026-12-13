@@ -359,7 +359,8 @@ func TestScaleDeployment_RefusesBelowOneAndNeverUpdatesTheScale(t *testing.T) {
 }
 
 func TestScaleDeployment_AcceptsOne(t *testing.T) {
-	clientset, pod := scaleFixture(3)
+	// 2 -> 1 is a step of at most half, so it is the smallest allowed scale-down.
+	clientset, pod := scaleFixture(2)
 	if _, err := execute.NewExecutor(clientset).ScaleDeployment(context.Background(), "default", pod, 1); err != nil {
 		t.Fatalf("scaling down to 1 is allowed, got: %v", err)
 	}
@@ -386,7 +387,6 @@ func TestScaleDeployment_ScaleUpIsBounded(t *testing.T) {
 		"100 is allowed":           {current: 60, want: 100, ok: true},
 		"1000 is never allowed":    {current: 600, want: 1000, ok: false},
 		"no change is not a scale": {current: 5, want: 5, ok: true},
-		"scale down is not capped": {current: 50, want: 3, ok: true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -406,6 +406,59 @@ func TestScaleDeployment_ScaleUpIsBounded(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "needs a human") {
 				t.Errorf("error should say it needs a human, got: %v", err)
+			}
+			if n := scaleUpdates(clientset); n != 0 {
+				t.Errorf("UpdateScale was called %d time(s) on a refused scale, want 0", n)
+			}
+			if got := replicasOf(t, clientset); got != tc.current {
+				t.Errorf("deployment changed to %d, want it left at %d", got, tc.current)
+			}
+		})
+	}
+}
+
+// A scale-down is bounded the same way a scale-up is: one step may go to at
+// most half of what runs now (rounded up, never below 1). Anything lower is a
+// human decision, so a bad value never reaches UpdateScale, in auto mode or on
+// the approval-resume path (both go through this executor).
+func TestScaleDeployment_ScaleDownIsBounded(t *testing.T) {
+	cases := map[string]struct {
+		current, want int32
+		ok            bool
+	}{
+		"50 to 25 is half":                 {current: 50, want: 25, ok: true},
+		"50 to 24 is too far":              {current: 50, want: 24, ok: false},
+		"50 to 1 is too far":               {current: 50, want: 1, ok: false},
+		"3 to 2 rounds half up":            {current: 3, want: 2, ok: true},
+		"3 to 1 is too far":                {current: 3, want: 1, ok: false},
+		"2 to 1 is half":                   {current: 2, want: 1, ok: true},
+		"1 to 1 is no change":              {current: 1, want: 1, ok: true},
+		"100 to 50 is half":                {current: 100, want: 50, ok: true},
+		"99 to 50 rounds half up":          {current: 99, want: 50, ok: true},
+		"99 to 49 is too far":              {current: 99, want: 49, ok: false},
+		"no change is not a scale-down":    {current: 5, want: 5, ok: true},
+		"a small step down is always fine": {current: 50, want: 49, ok: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			clientset, pod := scaleFixture(tc.current)
+			_, err := execute.NewExecutor(clientset).ScaleDeployment(context.Background(), "default", pod, tc.want)
+			if tc.ok {
+				if err != nil {
+					t.Fatalf("current %d -> %d should be allowed, got: %v", tc.current, tc.want, err)
+				}
+				if got := replicasOf(t, clientset); got != tc.want {
+					t.Errorf("replicas = %d, want %d", got, tc.want)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("current %d -> %d should be refused", tc.current, tc.want)
+			}
+			for _, part := range []string{"may go down to at least", "half of current", "needs a human"} {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("error should contain %q, got: %v", part, err)
+				}
 			}
 			if n := scaleUpdates(clientset); n != 0 {
 				t.Errorf("UpdateScale was called %d time(s) on a refused scale, want 0", n)

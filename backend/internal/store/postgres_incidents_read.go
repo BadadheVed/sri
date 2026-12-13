@@ -4,21 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 )
 
 // Each incident joins its latest remediation action and that action's latest
-// approval decision. Latest means newest created_at, id as the tie-break.
-const incidentSummarySQL = `
-SELECT i.id::text, i.namespace, i.kind, i.name, COALESCE(i.failure_mode, ''), i.status, i.first_seen, i.last_seen,
-       a.id::text, a.action_type, a.status, a.requires_approval, COALESCE(a.approval_reason, ''), COALESCE(a.outcome, ''),
-       a.executed_at, a.verified_at, a.created_at,
-       COALESCE(d.decision, '')
-FROM incidents i
+// approval decision. The state CASE mirrors DeriveState in the memory store.
+const incidentStateJoinsSQL = `
 LEFT JOIN LATERAL (
-    SELECT * FROM remediation_actions ra
+    SELECT ra.id, ra.action_type, ra.requires_approval, ra.outcome, ra.executed_at
+    FROM remediation_actions ra
     WHERE ra.incident_id = i.id
     ORDER BY ra.created_at DESC, ra.id DESC
     LIMIT 1
@@ -28,42 +25,66 @@ LEFT JOIN LATERAL (
     WHERE ap.remediation_action_id = a.id
     ORDER BY ap.decided_at DESC NULLS LAST, ap.created_at DESC
     LIMIT 1
-) d ON true`
+) d ON true
+CROSS JOIN LATERAL (
+    SELECT CASE
+        WHEN i.status IN ('pending_diagnosis', 'detected') THEN '` + StateDiagnosing + `'
+        WHEN a.id IS NULL THEN '` + StateNoAction + `'
+        WHEN d.decision = 'denied' THEN '` + StateDenied + `'
+        WHEN a.outcome = 'resolved' THEN '` + StateResolved + `'
+        WHEN a.outcome IN ('unresolved', 'contained', 'not_executed', 'unverified') THEN '` + StateUnresolved + `'
+        WHEN a.executed_at IS NOT NULL THEN '` + StateExecuting + `'
+        WHEN a.requires_approval AND d.decision IS DISTINCT FROM 'approved' THEN '` + StateAwaitingApproval + `'
+        ELSE '` + StateExecuting + `'
+    END AS state
+) derived`
+
+const incidentStateFromSQL = "\nFROM incidents i" + incidentStateJoinsSQL
+
+const incidentSummarySelectSQL = `
+SELECT i.id::text, i.namespace, i.kind, i.name, COALESCE(i.failure_mode, ''), i.status, i.first_seen, i.last_seen,
+       derived.state, COALESCE(a.action_type, ''), a.requires_approval, COALESCE(a.outcome, '')`
+
+const incidentSummarySQL = incidentSummarySelectSQL + incidentStateFromSQL
+
+const incidentOrderSQL = ` ORDER BY i.last_seen DESC, i.id DESC`
 
 func scanSummary(row pgx.Row) (IncidentSummary, error) {
-	var (
-		inc                       Incident
-		aID, aType, aStatus       *string
-		aRequires                 *bool
-		aReason, aOutcome         string
-		aExecuted, aVerified, aAt *time.Time
-		decision                  string
-	)
-	if err := row.Scan(&inc.ID, &inc.Namespace, &inc.Kind, &inc.Name, &inc.FailureMode, &inc.Status, &inc.FirstSeen, &inc.LastSeen,
-		&aID, &aType, &aStatus, &aRequires, &aReason, &aOutcome, &aExecuted, &aVerified, &aAt, &decision); err != nil {
+	var s IncidentSummary
+	if err := row.Scan(&s.ID, &s.Namespace, &s.Kind, &s.Name, &s.FailureMode, &s.Status, &s.FirstSeen, &s.LastSeen,
+		&s.State, &s.ActionType, &s.RequiresApproval, &s.Outcome); err != nil {
 		return IncidentSummary{}, err
 	}
-	inc.FirstSeen, inc.LastSeen = utc(inc.FirstSeen), utc(inc.LastSeen)
-
-	var latest *ActionRow
-	if aID != nil {
-		latest = &ActionRow{
-			ID: *aID, ActionType: *aType, Status: *aStatus, RequiresApproval: *aRequires,
-			ApprovalReason: aReason, Outcome: aOutcome,
-			ExecutedAt: utcPtr(aExecuted), VerifiedAt: utcPtr(aVerified), CreatedAt: utc(*aAt),
-		}
-	}
-	return newSummary(inc, latest, decision), nil
+	s.FirstSeen, s.LastSeen = utc(s.FirstSeen), utc(s.LastSeen)
+	return s, nil
 }
 
-// querySummaries returns summaries newest first. State is derived in Go (by
-// DeriveState, shared with the memory store), so a state filter is applied
-// while streaming rows and the limit counts only matching ones; without a
-// state filter the limit goes to SQL.
-func (s *PostgresStore) querySummaries(ctx context.Context, where string, args []any, state string, limit int) ([]IncidentSummary, error) {
-	sql := incidentSummarySQL + where + ` ORDER BY i.last_seen DESC, i.id DESC`
-	if limit > 0 && state == "" {
-		sql += ` LIMIT ` + strconv.Itoa(limit)
+func (s *PostgresStore) ListIncidents(ctx context.Context, f IncidentFilter) ([]IncidentSummary, error) {
+	var args []any
+	var conditions []string
+	if f.Namespace != "" {
+		args = append(args, f.Namespace)
+		conditions = append(conditions, `i.namespace = $1`)
+	}
+	if f.State != "" {
+		args = append(args, f.State)
+		conditions = append(conditions, `derived.state = $`+strconv.Itoa(len(args)))
+	}
+	where := ""
+	if len(conditions) > 0 {
+		where = ` WHERE ` + strings.Join(conditions, ` AND `)
+	}
+	limit := normalizeLimit(f.Limit)
+	var sql string
+	if f.State == "" {
+		// These filters depend only on the incident. Select the page before
+		// looking up actions and approvals. Keep the bounded LIMIT visible to
+		// the planner so a generic prepared plan still knows the page size.
+		page := `SELECT * FROM incidents i` + where + incidentOrderSQL + ` LIMIT ` + strconv.Itoa(limit)
+		sql = incidentSummarySelectSQL + ` FROM (` + page + `) i` + incidentStateJoinsSQL + incidentOrderSQL
+	} else {
+		args = append(args, limit)
+		sql = incidentSummarySQL + where + incidentOrderSQL + ` LIMIT $` + strconv.Itoa(len(args))
 	}
 	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
@@ -77,26 +98,12 @@ func (s *PostgresStore) querySummaries(ctx context.Context, where string, args [
 		if err != nil {
 			return nil, err
 		}
-		if state != "" && sum.State != state {
-			continue
-		}
 		out = append(out, sum)
-		if limit > 0 && len(out) >= limit {
-			break
-		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	return out, nil
-}
-
-func (s *PostgresStore) ListIncidents(ctx context.Context, f IncidentFilter) ([]IncidentSummary, error) {
-	where, args := "", []any(nil)
-	if f.Namespace != "" {
-		where, args = ` WHERE i.namespace = $1`, []any{f.Namespace}
-	}
-	return s.querySummaries(ctx, where, args, f.State, normalizeLimit(f.Limit))
 }
 
 func (s *PostgresStore) IncidentDetail(ctx context.Context, id string) (IncidentDetail, error) {
@@ -194,11 +201,23 @@ func (s *PostgresStore) incidentAuditEvents(ctx context.Context, incidentID stri
 }
 
 func (s *PostgresStore) OverviewStats(ctx context.Context, since time.Time) (Overview, error) {
-	summaries, err := s.querySummaries(ctx, "", nil, "", 0)
+	rows, err := s.pool.Query(ctx, `SELECT derived.state, count(*)`+incidentStateFromSQL+` GROUP BY derived.state`)
 	if err != nil {
 		return Overview{}, err
 	}
-	var mttr *float64
+	ov := newOverview(nil, nil)
+	var state string
+	var count int
+	_, err = pgx.ForEachRow(rows, []any{&state, &count}, func() error {
+		ov.CountsByState[state] = count
+		if isOpenState(state) {
+			ov.Open += count
+		}
+		return nil
+	})
+	if err != nil {
+		return Overview{}, err
+	}
 	err = s.pool.QueryRow(ctx,
 		`SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (a.verified_at - i.first_seen))::float8)
 		 FROM incidents i
@@ -209,9 +228,9 @@ func (s *PostgresStore) OverviewStats(ctx context.Context, since time.Time) (Ove
 		     LIMIT 1
 		 ) a ON true
 		 WHERE a.outcome = 'resolved' AND a.verified_at IS NOT NULL AND i.first_seen >= $1`, since,
-	).Scan(&mttr)
+	).Scan(&ov.MTTRMedianSeconds)
 	if err != nil {
 		return Overview{}, err
 	}
-	return newOverview(summaries, mttr), nil
+	return ov, nil
 }

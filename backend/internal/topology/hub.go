@@ -178,6 +178,16 @@ func (h *Hub) Publish(rates map[EdgeKey]EdgeRate) {
 	if rates == nil {
 		rates = map[EdgeKey]EdgeRate{}
 	}
+	h.mu.Lock()
+	if len(h.clients) == 0 {
+		// The next subscriber still needs the latest rates. Register builds
+		// its own namespace frame, so there is no frame to build on this tick.
+		h.rates = rates
+		h.mu.Unlock()
+		return
+	}
+	h.mu.Unlock()
+
 	nsBytes, nsHash := h.namespacesFrameBytes()
 	h.mu.Lock()
 	defer h.mu.Unlock()

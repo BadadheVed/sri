@@ -151,6 +151,10 @@ export interface PermissionsSettings {
   read_tools: { name: string; enabled: boolean }[];
   // Actions that always need a person. Read-only.
   safety_floor: string[];
+  // false when the backend has no runtime config token, so the AI service never
+  // reads the read-tool switches and uses every tool. Absent from an older
+  // backend: treat a missing value as true so no false warning is shown.
+  read_tools_enforced?: boolean;
 }
 
 // The PUT body lists the names that are switched on; everything else is off.

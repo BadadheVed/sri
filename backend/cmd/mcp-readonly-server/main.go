@@ -50,6 +50,19 @@ type DescribeDeploymentOutput struct {
 	Summary introspect.DeploymentSummary `json:"summary"`
 }
 
+type DescribeCronJobInput struct {
+	Namespace string `json:"namespace" jsonschema:"the namespace of the CronJob or Job"`
+	Name      string `json:"name" jsonschema:"the CronJob's name, or the name of one of its Jobs (it is resolved to the owning CronJob)"`
+}
+type ListPullSecretCandidatesInput struct {
+	Namespace  string `json:"namespace" jsonschema:"the namespace to look in"`
+	Deployment string `json:"deployment,omitempty" jsonschema:"optional: a Deployment's name; names already on its pod template are left out and listed separately"`
+}
+
+type DescribeCronJobOutput struct {
+	Summary introspect.CronJobSummary `json:"summary"`
+}
+
 // The cluster-state tools take no secrets and return compact, capped lists —
 // see introspect/cluster.go for exactly which fields leave the process.
 type NoInput struct{}
@@ -119,6 +132,24 @@ func main() {
 		return nil, DescribeDeploymentOutput{Summary: summary}, nil
 	}
 
+	describeCronJob := func(ctx context.Context, req *mcp.CallToolRequest, input DescribeCronJobInput) (*mcp.CallToolResult, DescribeCronJobOutput, error) {
+		summary, err := introspect.DescribeCronJob(ctx, clientset, input.Namespace, input.Name)
+		if err != nil {
+			slog.Error("describe_cronjob failed", "namespace", input.Namespace, "name", input.Name, "error", err)
+			return nil, DescribeCronJobOutput{}, err
+		}
+		return nil, DescribeCronJobOutput{Summary: summary}, nil
+	}
+
+	listPullSecretCandidates := func(ctx context.Context, req *mcp.CallToolRequest, input ListPullSecretCandidatesInput) (*mcp.CallToolResult, introspect.PullSecretCandidates, error) {
+		out, err := introspect.ListPullSecretCandidates(ctx, clientset, input.Namespace, input.Deployment)
+		if err != nil {
+			slog.Error("list_pull_secret_candidates failed", "namespace", input.Namespace, "deployment", input.Deployment, "error", err)
+			return nil, introspect.PullSecretCandidates{}, err
+		}
+		return nil, out, nil
+	}
+
 	clusterOverview := func(ctx context.Context, req *mcp.CallToolRequest, input NoInput) (*mcp.CallToolResult, introspect.Overview, error) {
 		overview, err := introspect.ClusterOverview(ctx, clientset)
 		if err != nil {
@@ -168,6 +199,8 @@ func main() {
 	mcp.AddTool(server, &mcp.Tool{Name: "get_pod_events", Description: "Returns the newest 20 Kubernetes Events involving a pod, newest first, each message cut to 300 characters. Results are capped. Read-only."}, getPodEvents)
 	mcp.AddTool(server, &mcp.Tool{Name: "describe_pod", Description: "Returns a compact status summary of a pod: phase, container states, restart counts. Read-only."}, describePod)
 	mcp.AddTool(server, &mcp.Tool{Name: "describe_deployment", Description: "Resolves the pod's owning Deployment and returns its rollout state (current image, replica counts, current revision) plus the previous revision's image if one exists — use this to tell apart 'a recent rollout broke this' from 'this never worked'. Read-only."}, describeDeployment)
+	mcp.AddTool(server, &mcp.Tool{Name: "describe_cronjob", Description: "Takes a CronJob's name or the name of one of its Jobs (resolved to the owning CronJob) and returns its schedule, whether it is suspended, its concurrency policy, how many Jobs it owns, and its newest 5 Jobs, newest first, each with status (failed, succeeded, active or pending), start time and, for a failed Job, the reason and message of its Failed condition (cut to 500 characters). Use it to see whether a CronJob's last runs keep failing for the same reason. Read-only."}, describeCronJob)
+	mcp.AddTool(server, &mcp.Tool{Name: "list_pull_secret_candidates", Description: "Lists the NAMES of image pull secrets that Pods and ServiceAccounts in a namespace already use (at most 25, sorted), never a Secret's contents: SAGE cannot read Secrets. With deployment set, names already on that Deployment's pod template are left out of candidates and listed in already_on_deployment. These are the only names set_image_pull_secret can add, and a human picks one in Slack. An empty list means no pull secret exists in the namespace that SAGE can see. Read-only."}, listPullSecretCandidates)
 
 	mcp.AddTool(server, &mcp.Tool{Name: "cluster_overview", Description: "START HERE for 'what is the state of my cluster?'. One cheap digest of the whole cluster: nodes ready/total, namespace count, pod counts by phase and how many are unhealthy, deployment counts healthy/unhealthy, plus the 20 worst pods (with a status such as CrashLoopBackOff, ImagePullBackOff, OOMKilled, Unschedulable, NotReady) and the 10 worst deployments, by real name and namespace. 'partial' is true only on a cluster too large to count in full. 'errors', when present, names each part that could not be read (for example nodes); that part's numbers are then 0 meaning unknown, so say it could not be checked. Follow up with list_pods or list_deployments for detail. Read-only."}, clusterOverview)
 	mcp.AddTool(server, &mcp.Tool{Name: "list_namespaces", Description: "Lists namespaces (alphabetical, at most 200) with their phase (Active or Terminating) and pod count. Use it to learn the real namespace names before asking about a namespace. Read-only."}, listNamespaces)

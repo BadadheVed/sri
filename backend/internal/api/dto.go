@@ -253,13 +253,17 @@ type permissionsDTO struct {
 	Actions     []actionPermissionDTO `json:"actions"`
 	ReadTools   []readToolDTO         `json:"read_tools"`
 	SafetyFloor []string              `json:"safety_floor"`
+	// ReadToolsEnforced: false when the backend has no runtime-config token, so
+	// the read-tool switches do not reach ai/.
+	ReadToolsEnforced bool `json:"read_tools_enforced"`
 }
 
 func newPermissionsDTO(p settingsvc.PermissionsSettings) permissionsDTO {
 	out := permissionsDTO{
-		Actions:     make([]actionPermissionDTO, 0, len(p.Actions)),
-		ReadTools:   make([]readToolDTO, 0, len(p.ReadTools)),
-		SafetyFloor: append([]string{}, p.SafetyFloor...),
+		Actions:           make([]actionPermissionDTO, 0, len(p.Actions)),
+		ReadTools:         make([]readToolDTO, 0, len(p.ReadTools)),
+		SafetyFloor:       append([]string{}, p.SafetyFloor...),
+		ReadToolsEnforced: p.ReadToolsEnforced,
 	}
 	for _, a := range p.Actions {
 		out.Actions = append(out.Actions, actionPermissionDTO{Name: a.Name, Label: a.Label, Enabled: a.Enabled, Effective: a.Effective, ApprovalOnly: a.ApprovalOnly})

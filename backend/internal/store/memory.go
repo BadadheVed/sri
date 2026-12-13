@@ -64,6 +64,7 @@ type MemoryStore struct {
 	clusters    map[string]Cluster
 	settings    map[string]memSetting
 	credentials map[string]Credential
+	parked      map[string]ParkedApproval // durable approvals, keyed by action id (memory_approvals.go)
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -76,6 +77,7 @@ func NewMemoryStore() *MemoryStore {
 		clusters:    make(map[string]Cluster),
 		settings:    make(map[string]memSetting),
 		credentials: make(map[string]Credential),
+		parked:      make(map[string]ParkedApproval),
 	}
 }
 
@@ -163,6 +165,19 @@ func (s *MemoryStore) MarkVerified(ctx context.Context, actionID, outcome string
 	a.Status = "verified"
 	a.Outcome = outcome
 	a.VerifiedAt = &now
+	s.Actions[actionID] = a
+	return nil
+}
+
+func (s *MemoryStore) MarkFailed(ctx context.Context, actionID, outcome string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.Actions[actionID]
+	if !ok {
+		return fmt.Errorf("unknown action id %q", actionID)
+	}
+	a.Status = "failed"
+	a.Outcome = outcome
 	s.Actions[actionID] = a
 	return nil
 }

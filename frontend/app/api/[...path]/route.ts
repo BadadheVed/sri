@@ -17,16 +17,20 @@ import {
 // blocklist: authorization, host and the hop-by-hop headers (connection,
 // keep-alive, transfer-encoding, upgrade, te, trailer, proxy-*) are dropped
 // because they are not listed. origin is forwarded unchanged; the backend's
-// CSRF check compares it to its allowed origins.
-const FORWARDED_REQUEST_HEADERS = [
-  "cookie",
-  "content-type",
-  "accept",
-  "origin",
-  "user-agent",
-  "accept-language",
-  "x-forwarded-for",
-];
+// CSRF check compares it to its allowed origins. x-forwarded-for is not here:
+// see forwardedRequestHeaders.
+const FORWARDED_REQUEST_HEADERS = ["cookie", "content-type", "accept", "origin", "user-agent", "accept-language"];
+
+// The backend keys its per-IP login limit on x-forwarded-for, so a client that
+// can set it freely can dodge that limit. It is passed on only when the
+// operator says a proxy in front of this server overwrites or appends the real
+// client address (TRUST_FORWARDED_FOR=true, exactly). Read on every request,
+// like BACKEND_URL, so changing it needs no rebuild.
+function forwardedRequestHeaders(): string[] {
+  return process.env.TRUST_FORWARDED_FOR === "true"
+    ? [...FORWARDED_REQUEST_HEADERS, "x-forwarded-for"]
+    : FORWARDED_REQUEST_HEADERS;
+}
 
 // Response headers copied back. Set-Cookie is handled separately because a
 // response can carry several and they must stay separate.
@@ -96,7 +100,7 @@ async function forward(request: Request, { params }: RouteContext): Promise<Resp
   target.search = new URL(request.url).search;
 
   const headers = new Headers();
-  for (const name of FORWARDED_REQUEST_HEADERS) {
+  for (const name of forwardedRequestHeaders()) {
     const value = request.headers.get(name);
     if (value !== null) headers.set(name, value);
   }

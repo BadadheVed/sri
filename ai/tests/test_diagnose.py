@@ -1,5 +1,7 @@
+import asyncio
 import logging
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -73,6 +75,26 @@ async def test_llm_first_falls_back_to_the_rule_when_the_model_call_fails():
     diagnosis = await diagnose(_incident("CrashLoopBackOff"), Broken(messages=iter([])), [], None, strategy="llm_first")
     assert diagnosis.recommended_action == "restart_pod"
     assert diagnosis.failure_mode == "CrashLoopBackOff"
+
+
+async def test_llm_first_falls_back_to_the_rule_on_its_investigation_deadline():
+    async def investigate(*_args):
+        await asyncio.Future()
+
+    with patch("ai.diagnose.investigate", investigate):
+        diagnosis = await diagnose(
+            _incident("CrashLoopBackOff"), None, [], None, strategy="llm_first",
+            deadline=asyncio.get_running_loop().time(),
+        )
+    assert diagnosis.recommended_action == "restart_pod"
+
+
+async def test_llm_first_does_not_treat_external_cancellation_as_a_failed_investigation():
+    with patch("ai.diagnose.investigate", AsyncMock(side_effect=asyncio.CancelledError)), pytest.raises(asyncio.CancelledError):
+        await diagnose(
+            _incident("CrashLoopBackOff"), None, [], None, strategy="llm_first",
+            deadline=asyncio.get_running_loop().time() + 60,
+        )
 
 
 async def test_llm_first_still_raises_when_the_model_fails_and_no_rule_matches():
@@ -161,3 +183,138 @@ async def test_the_budget_only_applies_under_llm_first():
     before = exhausted.used
     answer = await diagnose(_incident("SchedulingFailed"), model, [], None, strategy="rules_first", meter=exhausted, daily_token_budget=1)
     assert answer.failure_mode == "X" and exhausted.used == before + 15
+
+
+# --- rule-only failure modes ------------------------------------------------------
+
+
+class _ModelMustNotBeCalled(GenericFakeChatModel):
+    """Records every call, so a call swallowed by diagnose()'s own fallback
+    (llm_first catches a failed investigation) still fails the test."""
+
+    calls: list[str] = []
+
+    def _generate(self, *args, **kwargs):
+        self.calls.append("_generate")
+        raise AssertionError("the model was invoked for a rule-only failure mode")
+
+    async def _agenerate(self, *args, **kwargs):
+        self.calls.append("_agenerate")
+        raise AssertionError("the model was invoked for a rule-only failure mode")
+
+    def bind_tools(self, *args, **kwargs):
+        self.calls.append("bind_tools")
+        return super().bind_tools(*args, **kwargs)
+
+
+def _evicted_incident(*types: str) -> PendingIncident:
+    now = datetime.now(timezone.utc)
+    return PendingIncident(
+        incident_id="incident-ev", namespace="default", kind="Pod", name="web-1",
+        group_key="default/ReplicaSet/web",
+        signals=[SignalPayload(type=t, severity="warning", timestamp=now, raw="The node was low on resource: memory.") for t in types],
+        first_seen=now, last_seen=now,
+    )
+
+
+def test_pod_evicted_is_a_rule_only_mode():
+    from ai.diagnose import RULE_ONLY_MODES
+
+    assert "PodEvicted" in RULE_ONLY_MODES
+    assert "JobFailed" not in RULE_ONLY_MODES
+
+
+@pytest.mark.parametrize("strategy", ["rules_first", "llm_first"])
+@pytest.mark.parametrize("meter,budget", [(None, 0), (UsageMeter(), 0), (_spent(10**9), 1)])
+async def test_pod_evicted_never_reaches_the_model_under_any_strategy(strategy, meter, budget):
+    model = _ModelMustNotBeCalled(messages=iter([]), calls=[])
+    diagnosis = await diagnose(
+        _evicted_incident("PodEvicted", "PodEvicted"), model, [], None,
+        strategy=strategy, meter=meter, daily_token_budget=budget,
+    )
+    assert model.calls == []
+    assert (diagnosis.failure_mode, diagnosis.recommended_action) == ("PodEvicted", "none")
+
+
+@pytest.mark.parametrize("strategy", ["rules_first", "llm_first"])
+async def test_rule_only_mode_with_no_confident_rule_still_never_asks_the_model(strategy, monkeypatch):
+    # Even if the rule analyzers had nothing to say, a rule-only incident must
+    # get a fixed "none" answer, not a paid investigation.
+    import ai.diagnose as diagnose_module
+
+    monkeypatch.setattr(diagnose_module, "run_rule_based_analyzers", lambda incident, enabled_actions=None: None)
+    model = _ModelMustNotBeCalled(messages=iter([]), calls=[])
+    diagnosis = await diagnose(_evicted_incident("PodEvicted"), model, [], None, strategy=strategy)
+    assert model.calls == []
+    assert (diagnosis.failure_mode, diagnosis.recommended_action) == ("PodEvicted", "none")
+
+
+@pytest.mark.parametrize("earlier", ["ProbeFailure", "CrashLoopBackOff", "SchedulingFailed"])
+@pytest.mark.parametrize("strategy,meter,budget", [
+    ("rules_first", None, 0),
+    ("llm_first", None, 0),
+    ("llm_first", UsageMeter(), 0),
+    ("llm_first", _spent(10**9), 1),
+])
+async def test_an_incident_with_any_eviction_is_rule_only(earlier, strategy, meter, budget):
+    # Node pressure: probes time out, then the kubelet evicts. The eviction is
+    # terminal for the pod, so the whole incident is rule-only: no model call
+    # and no restart of a dead pod.
+    model = _ModelMustNotBeCalled(messages=iter([]), calls=[])
+    diagnosis = await diagnose(
+        _evicted_incident(earlier, "PodEvicted"), model, [], None,
+        strategy=strategy, meter=meter, daily_token_budget=budget,
+    )
+    assert model.calls == []
+    assert (diagnosis.failure_mode, diagnosis.recommended_action) == ("PodEvicted", "none")
+
+
+@pytest.mark.parametrize("strategy", ["rules_first", "llm_first"])
+async def test_job_failed_goes_through_the_model(strategy):
+    fake_model = GenericFakeChatModel(
+        messages=iter([AIMessage(content='{"failure_mode": "JobFailed", "recommended_action": "none", "confidence": 0.6}')])
+    )
+    diagnosis = await diagnose(_incident("JobFailed"), fake_model, [], None, strategy=strategy)
+    assert diagnosis.failure_mode == "JobFailed" and diagnosis.confidence == 0.6
+
+
+# --- cleanup_failed_pod ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("strategy", ["rules_first", "llm_first"])
+@pytest.mark.parametrize("meter,budget", [(None, 0), (UsageMeter(), 0), (_spent(10**9), 1)])
+async def test_an_evicted_pod_gets_cleanup_failed_pod_from_the_rule_when_enabled_and_never_asks_the_model(strategy, meter, budget):
+    model = _ModelMustNotBeCalled(messages=iter([]), calls=[])
+    diagnosis = await diagnose(
+        _evicted_incident("PodEvicted"), model, [], None, ("restart_pod", "cleanup_failed_pod"),
+        strategy=strategy, meter=meter, daily_token_budget=budget,
+    )
+    assert model.calls == []
+    assert (diagnosis.failure_mode, diagnosis.recommended_action, diagnosis.action_params) == ("PodEvicted", "cleanup_failed_pod", {})
+
+
+@pytest.mark.parametrize("strategy", ["rules_first", "llm_first"])
+@pytest.mark.parametrize("enabled", [(), ("restart_pod",), None])
+async def test_an_evicted_pod_gets_none_when_cleanup_is_not_enabled(strategy, enabled):
+    model = _ModelMustNotBeCalled(messages=iter([]), calls=[])
+    diagnosis = await diagnose(_evicted_incident("PodEvicted"), model, [], None, enabled, strategy=strategy)
+    assert model.calls == []
+    assert (diagnosis.failure_mode, diagnosis.recommended_action) == ("PodEvicted", "none")
+
+
+async def test_the_model_is_never_offered_cleanup_and_its_answer_for_it_is_rejected():
+    # A crash loop is investigated by the model under llm_first; the action list
+    # it sees must not name cleanup_failed_pod, and an answer naming it is "none".
+    seen: list[str] = []
+
+    class _Recording(GenericFakeChatModel):
+        def _generate(self, messages, *args, **kwargs):
+            seen.extend(str(m.content) for m in messages)
+            return super()._generate(messages, *args, **kwargs)
+
+    model = _Recording(messages=iter([AIMessage(content='{"failure_mode": "ProbeFailure", "recommended_action": "cleanup_failed_pod", "confidence": 0.9}')]))
+    diagnosis = await diagnose(
+        _incident("ProbeFailure"), model, [], None, ("restart_pod", "cleanup_failed_pod"), strategy="llm_first",
+    )
+    assert seen and all("cleanup_failed_pod" not in text for text in seen)
+    assert diagnosis.recommended_action == "none"

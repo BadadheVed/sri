@@ -156,7 +156,8 @@ runtimeConfigToken: ""
 # pod that can reach sage-nats can publish to those subjects. Empty = no NATS
 # authentication (local development). The bundled NATS only requires it when you
 # also pass `-f helm/values-nats-auth.yaml` (a chart value cannot set another
-# chart's values; the chart fails to render if only one of the two is set).
+# chart's values; the chart fails to render if only one of the two is set, or if
+# the overlay names a different Secret than this release's: see that file).
 # With secrets.existingSecret, put NATS_TOKEN in that Secret instead.
 natsToken: ""
 
@@ -215,6 +216,14 @@ remediation:
 timeouts:
   verifySeconds: 60
   correlationWindowSeconds: 60
+  # Time to load AI settings and diagnose one incident before the callback.
+  diagnosisSeconds: 300
+
+# How long a posted Slack approval stays decidable (a Go duration, 1m to 168h).
+# Approvals are stored in Postgres, so they survive a backend restart; one that
+# outlives this is expired and a late click runs nothing. The backend refuses to
+# start on a value outside the range.
+approvalTtl: 24h
 
 slack:
   approvalChannel: "#sre-approvals"

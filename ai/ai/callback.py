@@ -21,7 +21,9 @@ async def post_diagnosis(
     url = f"{settings.backend_callback_url}/internal/incidents/{incident_id}/diagnosis"
     owns_client = client is None
     if client is None:
-        client = httpx.AsyncClient(timeout=10.0)
+        # The backend answers only after execute + verify, so the budget is a
+        # setting (CALLBACK_TIMEOUT_SECONDS), well above the verify wait.
+        client = httpx.AsyncClient(timeout=settings.callback_timeout_seconds)
     try:
         response = await client.post(
             url,

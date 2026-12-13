@@ -9,8 +9,11 @@ import { settings as settingsApi } from '@/lib/api'
 import { withCluster } from '@/lib/cluster-context'
 import {
   ACTION_DESCRIPTIONS,
+  ACTION_NOTES,
+  AUTO_ONLY_ACTIONS,
   FLOOR_DESCRIPTIONS,
   READ_TOOL_DESCRIPTIONS,
+  READ_TOOL_NOTES,
   diffSelection,
   effectiveState,
   permissionSentence,
@@ -31,11 +34,38 @@ const CHIPS: Record<EffectiveAction, { label: string; tone: ChipTone }> = {
 // "Runs automatically" or as an ordinary held fix.
 const ALWAYS_ASKS: { label: string; tone: ChipTone } = { label: 'Always asks on Slack', tone: 'warn' }
 
+// An auto-only action neither runs nor asks in manual mode.
+const IDLE_IN_MANUAL: { label: string; tone: ChipTone } = { label: 'Does nothing in manual mode', tone: 'neutral' }
+
+function chipFor(mode: RemediationMode, on: boolean, approvalOnly: boolean, autoOnly: boolean): { label: string; tone: ChipTone } {
+  if (approvalOnly && on) return ALWAYS_ASKS
+  if (autoOnly && on && mode !== 'auto') return IDLE_IN_MANUAL
+  return CHIPS[effectiveState(mode, on, autoOnly)]
+}
+
+// The one-line description, then a second line when there is a note.
+function withNote(description: string | undefined, note: string | undefined): ReactNode {
+  if (!note) return description
+  return (
+    <>
+      {description && <span className="block">{description}</span>}
+      <span className="block">{note}</span>
+    </>
+  )
+}
+
 // What the "allow these actions" dialog promises. Approval-only actions are
 // never promised to run without asking.
 function confirmNote(mode: RemediationMode, added: string[], alwaysAsk: Set<string>): string {
   const asks = added.filter((name) => alwaysAsk.has(name))
-  if (mode !== 'auto' || asks.length === added.length) return 'Each fix will wait for approval.'
+  if (mode !== 'auto') {
+    // An auto-only action neither waits nor runs in manual mode; do not call it held.
+    const idle = added.filter((name) => AUTO_ONLY_ACTIONS.has(name))
+    if (idle.length === 0) return 'Each fix will wait for approval.'
+    const note = `${idle.join(', ')} does nothing in manual mode: it runs only in auto mode.`
+    return idle.length === added.length ? note : `Each other fix will wait for approval. ${note}`
+  }
+  if (asks.length === added.length) return 'Each fix will wait for approval.'
   if (asks.length === 0) return 'These will run without asking.'
   return `These will run without asking, except ${asks.join(', ')}, which always asks on Slack first.`
 }
@@ -54,7 +84,26 @@ function toggled(list: string[], name: string, on: boolean): string[] {
   return on ? [...rest, name] : rest
 }
 
-function Band({ title, description, icon, note, children }: { title: string; description: string; icon?: ReactNode; note?: string; children: ReactNode }) {
+// Shown above the read tools when the backend has no runtime config token. The
+// switches still save, so they are not disabled; they just change nothing yet.
+const READ_TOOLS_NOT_ENFORCED =
+  'These switches are not in effect on this install. The AI service has no runtime config token, so it uses every read tool, including pod logs. Set runtimeConfigToken in the Helm values to enforce them.'
+
+function Band({
+  title,
+  description,
+  icon,
+  notice,
+  note,
+  children,
+}: {
+  title: string
+  description: string
+  icon?: ReactNode
+  notice?: string
+  note?: string
+  children: ReactNode
+}) {
   const id = useId()
   return (
     <section aria-labelledby={id} className="border-t border-line-strong py-8 first:border-t-0 first:pt-0">
@@ -63,6 +112,7 @@ function Band({ title, description, icon, note, children }: { title: string; des
         {title}
       </h2>
       <p className="mt-1.5 max-w-2xl text-muted">{description}</p>
+      {notice && <ReadOnlyNotice className="mt-4 max-w-2xl">{notice}</ReadOnlyNotice>}
       <ul className="mt-5 flex flex-col">{children}</ul>
       {note && <p className="mt-4 max-w-2xl text-sm text-muted">{note}</p>}
     </section>
@@ -151,7 +201,7 @@ export function TrustLadder({ initial, mode }: TrustLadderProps) {
     else void save()
   }
 
-  const sentence = permissionSentence(mode, selection.actions, actionNames, [...alwaysAsk])
+  const sentence = permissionSentence(mode, selection.actions, actionNames, [...alwaysAsk], actionNames.filter((n) => AUTO_ONLY_ACTIONS.has(n)))
 
   return (
     <div className="flex flex-col">
@@ -185,13 +235,15 @@ export function TrustLadder({ initial, mode }: TrustLadderProps) {
       <Band
         title="Look"
         description="Read-only tools the AI uses to investigate. They cannot change the cluster."
+        // A missing field means an older backend, which has no such warning to give.
+        notice={saved.read_tools_enforced === false ? READ_TOOLS_NOT_ENFORCED : undefined}
         note="Advisory: the AI service applies these limits. The read-only tool server does not enforce them itself."
       >
         {saved.read_tools.map(({ name }) => (
           <PermissionRow
             key={name}
             name={name}
-            description={READ_TOOL_DESCRIPTIONS[name]}
+            description={withNote(READ_TOOL_DESCRIPTIONS[name], READ_TOOL_NOTES[name])}
             checked={selection.tools.includes(name)}
             onChange={(on) => change({ ...selection, tools: toggled(selection.tools, name, on) })}
             disabled={!isAdmin || saving}
@@ -199,15 +251,15 @@ export function TrustLadder({ initial, mode }: TrustLadderProps) {
         ))}
       </Band>
 
-      <Band title="Fix reversibly" description="Actions SAGE can run. Each can be undone.">
+      <Band title="Fix reversibly" description="Actions SAGE can run. Most can be undone; cleaning up a failed pod removes it for good (its reason is kept in the audit log).">
         {actions.map(({ name, label: actionLabel, approval_only }) => {
           const on = selection.actions.includes(name)
-          const { label, tone } = approval_only && on ? ALWAYS_ASKS : CHIPS[effectiveState(mode, on)]
+          const { label, tone } = chipFor(mode, on, Boolean(approval_only), AUTO_ONLY_ACTIONS.has(name))
           return (
             <PermissionRow
               key={name}
               name={name}
-              description={actionLabel || ACTION_DESCRIPTIONS[name]}
+              description={withNote(actionLabel || ACTION_DESCRIPTIONS[name], ACTION_NOTES[name])}
               checked={on}
               onChange={(next) => change({ ...selection, actions: toggled(selection.actions, name, next) })}
               disabled={!isAdmin || saving}

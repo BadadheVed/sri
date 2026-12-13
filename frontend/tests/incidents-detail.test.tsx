@@ -44,6 +44,15 @@ describe("IncidentFacts", () => {
     expect(fact("Action")).toHaveTextContent("Needs approval");
   });
 
+  it.each([
+    ["contained", "Contained, not fixed"],
+    ["not_executed", "Not executed: SAGE stopped before or while running it; check the cluster"],
+    ["unverified", "Could not be confirmed: it may or may not have run"],
+  ])("reads the outcome %s as %s", (outcome, text) => {
+    render(<IncidentFacts incident={incident({ outcome })} />);
+    expect(fact("Outcome")).toHaveTextContent(text);
+  });
+
   it("shows dashes when there is no action or outcome, and does not guess approval", () => {
     render(<IncidentFacts incident={incident({ action_type: "", requires_approval: null, outcome: "" })} />);
     expect(fact("Action")).toHaveTextContent("—");
@@ -136,7 +145,7 @@ describe("IncidentHeader", () => {
     expect(screen.getByText("—")).toBeInTheDocument();
   });
 
-  it("says approved, not run, with the note, when an approved fix never ran", () => {
+  it("says approved, running, with the note, while an approved fix has not finished", () => {
     const approvedNotRun = incident({
       state: "executing",
       actions: [
@@ -155,8 +164,8 @@ describe("IncidentHeader", () => {
       approvals: [{ action_id: "a1", decision: "approved", decided_by: "ada@example.com", decided_at: "2026-11-12T10:00:20Z" }],
     });
     render(<IncidentHeader incident={approvedNotRun} backHref="/incidents" />);
-    expect(screen.getByText("Approved, not run")).toHaveAttribute("data-tone", "warn");
+    expect(screen.getByText("Approved, running")).toHaveAttribute("data-tone", "info");
     expect(screen.queryByText("Executing")).not.toBeInTheDocument();
-    expect(screen.getByText("SAGE recorded the approval but does not run held fixes on its own yet.")).toBeInTheDocument();
+    expect(screen.getByText("Approved on Slack; SAGE is running the fix. If this stays here for more than a few minutes, the backend may have restarted before running it; check the audit log and trigger it again.")).toBeInTheDocument();
   });
 });

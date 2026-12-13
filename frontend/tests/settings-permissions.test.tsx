@@ -57,7 +57,7 @@ function row(name: string): HTMLInputElement {
 // The chip sits in the same list item as its checkbox.
 function chipFor(name: string): HTMLElement {
   const item = row(name).closest('li') as HTMLElement
-  return within(item).getByText(/Runs automatically|Held for approval|Always asks on Slack|Disabled/)
+  return within(item).getByText(/Runs automatically|Held for approval|Always asks on Slack|Does nothing in manual mode|Disabled/)
 }
 
 beforeEach(() => jest.resetAllMocks())
@@ -152,6 +152,146 @@ describe('approval-only actions', () => {
   })
 })
 
+describe('the new actions', () => {
+  const suspend = (enabled: boolean): PermissionsSettings['actions'][number] => ({
+    name: 'suspend_cronjob',
+    label: 'Pause a CronJob whose last 3 runs all failed, so it starts no new ones (always asks first)',
+    enabled,
+    effective: enabled ? 'approval' : 'disabled',
+    approval_only: true,
+  })
+  const pullSecret = (enabled: boolean): PermissionsSettings['actions'][number] => ({
+    name: 'set_image_pull_secret',
+    label: 'Add an existing image pull secret, which you pick in Slack, to a deployment (always asks first)',
+    enabled,
+    effective: enabled ? 'approval' : 'disabled',
+    approval_only: true,
+  })
+  // The backend reports `disabled` for it outside auto mode.
+  const cleanup = (enabled: boolean, mode: RemediationMode): PermissionsSettings['actions'][number] => ({
+    name: 'cleanup_failed_pod',
+    label: 'Remove a pod left behind in Failed state after eviction (never a running pod, never one without a controller)',
+    enabled,
+    effective: enabled && mode === 'auto' ? 'auto' : 'disabled',
+  })
+  const withNew = (enabled: boolean, mode: RemediationMode) =>
+    permissions({ actions: [...permissions().actions, suspend(enabled), pullSecret(enabled), cleanup(enabled, mode)] })
+
+  test('suspend_cronjob and set_image_pull_secret say they ask on Slack, in auto and in manual mode', () => {
+    for (const mode of ['auto', 'manual'] as const) {
+      const { unmount } = setup(mode, withNew(true, mode))
+      for (const name of ['suspend_cronjob', 'set_image_pull_secret']) {
+        expect(chipFor(name)).toHaveTextContent('Always asks on Slack')
+        expect(chipFor(name)).toHaveAttribute('data-tone', 'warn')
+      }
+      unmount()
+    }
+  })
+
+  test('cleanup_failed_pod runs automatically in auto mode', () => {
+    setup('auto', withNew(true, 'auto'))
+    expect(chipFor('cleanup_failed_pod')).toHaveTextContent('Runs automatically')
+    expect(chipFor('cleanup_failed_pod')).toHaveAttribute('data-tone', 'good')
+  })
+
+  test('cleanup_failed_pod says it does nothing in manual mode, not that it is held for approval', () => {
+    setup('manual', withNew(true, 'manual'))
+    expect(chipFor('cleanup_failed_pod')).toHaveTextContent('Does nothing in manual mode')
+    expect(chipFor('cleanup_failed_pod')).toHaveAttribute('data-tone', 'neutral')
+    expect(chipFor('cleanup_failed_pod')).not.toHaveTextContent('Held for approval')
+    // The ordinary fixes are still held.
+    expect(chipFor('restart_pod')).toHaveTextContent('Held for approval')
+  })
+
+  test('a switched-off cleanup_failed_pod is just Disabled in either mode', () => {
+    for (const mode of ['auto', 'manual'] as const) {
+      const { unmount } = setup(mode, withNew(false, mode))
+      expect(chipFor('cleanup_failed_pod')).toHaveTextContent('Disabled')
+      expect(chipFor('suspend_cronjob')).toHaveTextContent('Disabled')
+      unmount()
+    }
+  })
+
+  test('the chip follows the checkbox and the mode', async () => {
+    const { user, rerender } = setup('manual', withNew(false, 'manual'))
+    await user.click(row('cleanup_failed_pod'))
+    expect(chipFor('cleanup_failed_pod')).toHaveTextContent('Does nothing in manual mode')
+    rerender(ui('auto', withNew(false, 'auto')))
+    expect(chipFor('cleanup_failed_pod')).toHaveTextContent('Runs automatically')
+  })
+
+  test('each shows a plain note on what it never does, under the description', () => {
+    setup('auto', withNew(true, 'auto'))
+    const item = (name: string) => row(name).closest('li') as HTMLElement
+    expect(item('suspend_cronjob')).toHaveTextContent('It only stops new Jobs from starting and fixes nothing')
+    expect(item('suspend_cronjob')).toHaveTextContent('you unsuspend the CronJob yourself')
+    expect(item('set_image_pull_secret')).toHaveTextContent('SAGE never reads Secrets and never creates one')
+    expect(item('cleanup_failed_pod')).toHaveTextContent('In manual mode it does nothing and does not ask')
+    // The one-line label is still there, and an action without a note has none.
+    expect(item('suspend_cronjob')).toHaveTextContent('Pause a CronJob whose last 3 runs all failed')
+    expect(item('restart_pod')).not.toHaveTextContent('never')
+  })
+
+  test('the two new read tools say what they never do', () => {
+    setup(
+      'manual',
+      permissions({
+        read_tools: [
+          { name: 'describe_cronjob', enabled: true },
+          { name: 'list_pull_secret_candidates', enabled: true },
+        ],
+      }),
+    )
+    const item = (name: string) => row(name).closest('li') as HTMLElement
+    expect(item('describe_cronjob')).toHaveTextContent("Read a CronJob's schedule and how its last runs went")
+    expect(item('describe_cronjob')).toHaveTextContent('Also available to the cluster chat.')
+    expect(item('list_pull_secret_candidates')).toHaveTextContent('never their contents')
+    expect(item('list_pull_secret_candidates')).toHaveTextContent('Names only: it never reads a Secret. Not available to the cluster chat.')
+  })
+
+  test('the manual summary names cleanup_failed_pod as doing nothing; the auto summary says it runs', () => {
+    const { unmount } = setup('manual', withNew(true, 'manual'))
+    expect(
+      screen.getByText(
+        'In manual mode SAGE holds every enabled fix for approval, except cleanup_failed_pod, which does nothing in manual mode (it runs only in auto mode); disabled ones are skipped.',
+      ),
+    ).toBeInTheDocument()
+    unmount()
+    setup('auto', withNew(true, 'auto'))
+    expect(
+      screen.getByText(
+        'In auto mode SAGE will run: restart_pod, rollback_deployment, cleanup_failed_pod. Always asks on Slack first: suspend_cronjob, set_image_pull_secret. It will hold or skip: scale_deployment, patch_resources.',
+      ),
+    ).toBeInTheDocument()
+  })
+
+  test('the confirmation in manual mode does not call cleanup_failed_pod held', async () => {
+    const { user } = setup('manual', withNew(false, 'manual'))
+    await user.click(row('cleanup_failed_pod'))
+    await user.click(screen.getByRole('button', { name: 'Save permissions' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog).toHaveTextContent('cleanup_failed_pod does nothing in manual mode: it runs only in auto mode.')
+    expect(dialog).not.toHaveTextContent('Each fix will wait for approval.')
+  })
+
+  test('the confirmation in manual mode with another fix keeps the ordinary line for it', async () => {
+    const { user } = setup('manual', withNew(false, 'manual'))
+    await user.click(row('scale_deployment'))
+    await user.click(row('cleanup_failed_pod'))
+    await user.click(screen.getByRole('button', { name: 'Save permissions' }))
+    expect(await screen.findByRole('dialog')).toHaveTextContent(
+      'Each other fix will wait for approval. cleanup_failed_pod does nothing in manual mode: it runs only in auto mode.',
+    )
+  })
+
+  test('the confirmation in auto mode says cleanup_failed_pod will run without asking', async () => {
+    const { user } = setup('auto', withNew(false, 'auto'))
+    await user.click(row('cleanup_failed_pod'))
+    await user.click(screen.getByRole('button', { name: 'Save permissions' }))
+    expect(await screen.findByRole('dialog')).toHaveTextContent('These will run without asking.')
+  })
+})
+
 describe('TrustLadder structure', () => {
   test('three bands in order, each a labelled region', () => {
     setup()
@@ -162,7 +302,7 @@ describe('TrustLadder structure', () => {
       'Never without a human',
     ])
     expect(screen.getByText('Read-only tools the AI uses to investigate. They cannot change the cluster.')).toBeInTheDocument()
-    expect(screen.getByText('Actions SAGE can run. Each can be undone.')).toBeInTheDocument()
+    expect(screen.getByText('Actions SAGE can run. Most can be undone; cleaning up a failed pod removes it for good (its reason is kept in the audit log).')).toBeInTheDocument()
     expect(
       screen.getByText(
         'Deleting volumes, scaling to zero and deleting a node always need a person, in every mode. No setting changes that.',
@@ -204,6 +344,63 @@ describe('TrustLadder structure', () => {
     expect(
       screen.getByText('Advisory: the AI service applies these limits. The read-only tool server does not enforce them itself.'),
     ).toBeInTheDocument()
+  })
+
+  describe('when the read-tool switches are not in effect', () => {
+    const NOT_IN_EFFECT =
+      'These switches are not in effect on this install. The AI service has no runtime config token, so it uses every read tool, including pod logs. Set runtimeConfigToken in the Helm values to enforce them.'
+
+    function lookBand(): HTMLElement {
+      return screen.getByRole('region', { name: 'Look' })
+    }
+
+    test('says so next to the read tools when read_tools_enforced is false', () => {
+      setup('manual', permissions({ read_tools_enforced: false }))
+      const note = within(lookBand()).getByRole('note')
+      expect(note).toHaveTextContent(NOT_IN_EFFECT)
+      // Same band as the checkboxes, so it is read before them.
+      expect(within(lookBand()).getByRole('checkbox', { name: 'get_pod_logs' })).toBeInTheDocument()
+    })
+
+    test('does not disable the read-tool checkboxes', async () => {
+      const { user } = setup('manual', permissions({ read_tools_enforced: false }))
+      expect(row('get_pod_logs')).toBeEnabled()
+      await user.click(row('get_pod_logs'))
+      expect(row('get_pod_logs')).not.toBeChecked()
+      expect(screen.getByRole('button', { name: 'Save permissions' })).toBeInTheDocument()
+    })
+
+    test('keeps the advisory note about the read-only tool server', () => {
+      setup('manual', permissions({ read_tools_enforced: false }))
+      expect(screen.getByText(/^Advisory: the AI service applies these limits/)).toBeInTheDocument()
+    })
+
+    test('is shown to a viewer too, because it describes the install', () => {
+      setup('manual', permissions({ read_tools_enforced: false }), viewer)
+      expect(within(lookBand()).getByText(NOT_IN_EFFECT)).toBeInTheDocument()
+    })
+
+    test('is not shown when read_tools_enforced is true', () => {
+      setup('manual', permissions({ read_tools_enforced: true }))
+      expect(screen.queryByText(/not in effect on this install/)).not.toBeInTheDocument()
+      expect(within(lookBand()).queryByRole('note')).not.toBeInTheDocument()
+    })
+
+    test('is not shown when an older backend sends no read_tools_enforced', () => {
+      const older = permissions()
+      expect('read_tools_enforced' in older).toBe(false)
+      setup('manual', older)
+      expect(screen.queryByText(/not in effect on this install/)).not.toBeInTheDocument()
+    })
+
+    test('stays after a save that returns the same state', async () => {
+      api.putPermissions.mockResolvedValue(permissions({ read_tools_enforced: false }))
+      const { user } = setup('manual', permissions({ read_tools_enforced: false }))
+      await user.click(row('get_pod_events'))
+      await user.click(screen.getByRole('button', { name: 'Save permissions' }))
+      expect(await screen.findByText('Saved')).toBeInTheDocument()
+      expect(screen.getByText(NOT_IN_EFFECT)).toBeInTheDocument()
+    })
   })
 
   test('only the fix band has chips', () => {

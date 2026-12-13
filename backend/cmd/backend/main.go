@@ -87,6 +87,11 @@ func main() {
 	reconciler := reconcile.New(pgStore, restarter, publisher, slackClient, clientset, cfg.Mode, cfg.CorrelationWindow, cfg.VerifyTimeout)
 	// Mode, per-group cap and enabled actions now follow the stored settings.
 	reconciler.SetPolicySource(product.Holder)
+	// How long a posted approval stays decidable, and the sweep that marks
+	// overdue ones expired. Approvals live in the database, so they outlast a
+	// restart; the TTL is what bounds them.
+	reconciler.SetApprovalTTL(cfg.ApprovalTTL)
+	go reconciler.RunApprovalJanitor(ctx)
 	watcher := k8swatch.NewWatcher(clientset, func(s signal.Signal) { reconciler.OnSignal(ctx, s) }, cfg.SelfNamespace)
 
 	// metricsHub fans out live latency/throughput to WebSocket clients; the
@@ -148,9 +153,9 @@ func main() {
 		go topology.RunTopologyPoller(ctx, cfg.MetricsPollInterval, edgeScraper, topology.NewRateCalculator(cfg.MetricsPollInterval), topologyHub)
 	}
 
-	// Slack "Approve" resumes the remediation the reconciler parked when it
-	// posted the approval request.
-	routerOpts := append(product.RouterOptions(cfg), httpserver.WithApprovalDecisionHandler(reconciler.ResumeAfterDecision))
+	// Every Slack Approve/Deny click is settled by the reconciler against the
+	// approval it stored when it posted the request.
+	routerOpts := append(product.RouterOptions(cfg), httpserver.WithApprovalDecider(reconciler))
 	router := httpserver.NewRouter(slackClient, pgStore, reconciler, cfg.DiagnosisCallbackToken, metricsHub, cfg.MCPReadonlyToken, topologyHub, cfg.TopologyWSToken, routerOpts...)
 	go func() {
 		slog.Info("listening", "addr", cfg.HTTPAddr)

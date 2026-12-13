@@ -4,15 +4,19 @@ package mcpexecute_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -25,6 +29,26 @@ import (
 	"sre-platform/backend/internal/mcpauth"
 	"sre-platform/backend/internal/mcpexecute"
 )
+
+type setImagePullSecretInput struct {
+	Namespace  string `json:"namespace"`
+	Deployment string `json:"deployment"`
+	SecretName string `json:"secret_name"`
+}
+
+type setImagePullSecretOutput struct {
+	Status         string `json:"status"`
+	DeploymentName string `json:"deployment_name"`
+}
+
+type cleanupFailedPodInput struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+}
+
+type cleanupFailedPodOutput struct {
+	Status string `json:"status"`
+}
 
 type restartPodInput struct {
 	Namespace string `json:"namespace"`
@@ -93,6 +117,16 @@ type loosenProbesOutput struct {
 	DeploymentName string `json:"deployment_name"`
 }
 
+type suspendCronJobInput struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+}
+
+type suspendCronJobOutput struct {
+	Status      string `json:"status"`
+	CronJobName string `json:"cronjob_name"`
+}
+
 // startTestServer spins up a real MCP server, over real HTTP, backed by a
 // fake Kubernetes clientset — so the test below exercises the actual MCP
 // wire protocol and bearer-token check, not a mock of them.
@@ -156,6 +190,28 @@ func startTestServer(t *testing.T, token string, clientset *fake.Clientset) *htt
 		return nil, loosenProbesOutput{Status: "loosened", DeploymentName: deploymentName}, nil
 	}
 
+	suspendCronJob := func(ctx context.Context, req *mcp.CallToolRequest, input suspendCronJobInput) (*mcp.CallToolResult, suspendCronJobOutput, error) {
+		cronJobName, err := executor.SuspendCronJob(ctx, input.Namespace, input.Name)
+		if err != nil {
+			return nil, suspendCronJobOutput{}, err
+		}
+		return nil, suspendCronJobOutput{Status: "suspended", CronJobName: cronJobName}, nil
+	}
+
+	setImagePullSecret := func(ctx context.Context, req *mcp.CallToolRequest, input setImagePullSecretInput) (*mcp.CallToolResult, setImagePullSecretOutput, error) {
+		if err := executor.SetImagePullSecret(ctx, input.Namespace, input.Deployment, input.SecretName); err != nil {
+			return nil, setImagePullSecretOutput{}, err
+		}
+		return nil, setImagePullSecretOutput{Status: "set", DeploymentName: input.Deployment}, nil
+	}
+
+	cleanupFailedPod := func(ctx context.Context, req *mcp.CallToolRequest, input cleanupFailedPodInput) (*mcp.CallToolResult, cleanupFailedPodOutput, error) {
+		if err := executor.CleanupFailedPod(ctx, input.Namespace, input.Name); err != nil {
+			return nil, cleanupFailedPodOutput{}, err
+		}
+		return nil, cleanupFailedPodOutput{Status: "cleaned_up"}, nil
+	}
+
 	server := mcp.NewServer(&mcp.Implementation{Name: "sre-execute-test", Version: "v1.0.0"}, nil)
 	mcp.AddTool(server, &mcp.Tool{Name: "restart_pod", Description: "test tool"}, restartPod)
 	mcp.AddTool(server, &mcp.Tool{Name: "scale_deployment", Description: "test tool"}, scaleDeployment)
@@ -163,6 +219,9 @@ func startTestServer(t *testing.T, token string, clientset *fake.Clientset) *htt
 	mcp.AddTool(server, &mcp.Tool{Name: "rollback_deployment", Description: "test tool"}, rollbackDeployment)
 	mcp.AddTool(server, &mcp.Tool{Name: "rollout_restart", Description: "test tool"}, rolloutRestart)
 	mcp.AddTool(server, &mcp.Tool{Name: "loosen_probes", Description: "test tool"}, loosenProbes)
+	mcp.AddTool(server, &mcp.Tool{Name: "suspend_cronjob", Description: "test tool"}, suspendCronJob)
+	mcp.AddTool(server, &mcp.Tool{Name: "set_image_pull_secret", Description: "test tool"}, setImagePullSecret)
+	mcp.AddTool(server, &mcp.Tool{Name: "cleanup_failed_pod", Description: "test tool"}, cleanupFailedPod)
 
 	handler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server { return server }, nil)
 	ts := httptest.NewServer(mcpauth.RequireBearerToken(token, handler))
@@ -726,5 +785,203 @@ func TestClient_LoosenProbes_SurfacesRefusals(t *testing.T) {
 	}
 	if _, err := client.LoosenProbes(ctx, "default", "web-abc123-xyz", "liveness", map[string]int32{"timeout_seconds": 99}); err == nil || !strings.Contains(err.Error(), "timeout_seconds") {
 		t.Fatalf("want the range error naming the field, got: %v", err)
+	}
+}
+
+func suspendFixture(failedRuns int) []runtime.Object {
+	uid := types.UID("cron-uid-1")
+	suspended := false
+	objs := []runtime.Object{&batchv1.CronJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: "default", UID: uid},
+		Spec:       batchv1.CronJobSpec{Schedule: "0 2 * * *", Suspend: &suspended},
+	}}
+	for i := 0; i < 3; i++ {
+		cond := batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}
+		if i < failedRuns {
+			cond = batchv1.JobCondition{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}
+		}
+		objs = append(objs, &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: fmt.Sprintf("nightly-%d", i), Namespace: "default",
+				CreationTimestamp: metav1.NewTime(time.Now().Add(-time.Duration(i) * time.Hour)),
+				OwnerReferences:   []metav1.OwnerReference{{Kind: "CronJob", Name: "nightly", UID: uid}},
+			},
+			Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{cond}},
+		})
+	}
+	return objs
+}
+
+// TestClient_SuspendCronJob_CallsToolAndReturnsCronJobName round-trips a real
+// suspend_cronjob MCP call: the Job name goes in, the owning CronJob's name
+// comes back and it is suspended on the (fake) cluster.
+func TestClient_SuspendCronJob_CallsToolAndReturnsCronJobName(t *testing.T) {
+	ctx := context.Background()
+	clientset := fake.NewSimpleClientset(suspendFixture(3)...)
+	ts := startTestServer(t, "test-token", clientset)
+	client, err := mcpexecute.NewClient(ctx, ts.URL, "test-token")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	name, err := client.SuspendCronJob(ctx, "default", "nightly-0")
+	if err != nil {
+		t.Fatalf("SuspendCronJob: %v", err)
+	}
+	if name != "nightly" {
+		t.Errorf("cronjob name = %q, want nightly", name)
+	}
+	cj, err := clientset.BatchV1().CronJobs("default").Get(ctx, "nightly", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cj.Spec.Suspend == nil || !*cj.Spec.Suspend {
+		t.Error("the CronJob must be suspended")
+	}
+}
+
+// The guard's refusal reaches the caller as an error, and nothing changes.
+func TestClient_SuspendCronJob_SurfacesTheGuardRefusal(t *testing.T) {
+	ctx := context.Background()
+	clientset := fake.NewSimpleClientset(suspendFixture(2)...)
+	ts := startTestServer(t, "test-token", clientset)
+	client, err := mcpexecute.NewClient(ctx, ts.URL, "test-token")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if _, err := client.SuspendCronJob(ctx, "default", "nightly-0"); err == nil || !strings.Contains(err.Error(), "needs a human") {
+		t.Fatalf("want the guard refusal, got: %v", err)
+	}
+	cj, _ := clientset.BatchV1().CronJobs("default").Get(ctx, "nightly", metav1.GetOptions{})
+	if cj.Spec.Suspend != nil && *cj.Spec.Suspend {
+		t.Error("a refused call must not suspend the CronJob")
+	}
+}
+
+func pullSecretObjects() []runtime.Object {
+	return []runtime.Object{
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "shop"},
+			Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "app", Image: "registry.example.com/web:1"}},
+			}}},
+		},
+		&corev1.ServiceAccount{
+			ObjectMeta:       metav1.ObjectMeta{Name: "default", Namespace: "shop"},
+			ImagePullSecrets: []corev1.LocalObjectReference{{Name: "regcred"}},
+		},
+	}
+}
+
+// A real set_image_pull_secret MCP round trip adds the chosen name.
+func TestClient_SetImagePullSecret_AddsTheName(t *testing.T) {
+	ctx := context.Background()
+	clientset := fake.NewSimpleClientset(pullSecretObjects()...)
+	ts := startTestServer(t, "test-token", clientset)
+	client, err := mcpexecute.NewClient(ctx, ts.URL, "test-token")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if err := client.SetImagePullSecret(ctx, "shop", "web", "regcred"); err != nil {
+		t.Fatalf("SetImagePullSecret: %v", err)
+	}
+	d, err := clientset.AppsV1().Deployments("shop").Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps := d.Spec.Template.Spec.ImagePullSecrets; len(ps) != 1 || ps[0].Name != "regcred" {
+		t.Fatalf("imagePullSecrets = %+v, want [regcred]", ps)
+	}
+}
+
+// A name nobody in the namespace uses is refused by the server and reaches the
+// caller as an error; nothing changes.
+func TestClient_SetImagePullSecret_SurfacesTheRefusal(t *testing.T) {
+	ctx := context.Background()
+	clientset := fake.NewSimpleClientset(pullSecretObjects()...)
+	ts := startTestServer(t, "test-token", clientset)
+	client, err := mcpexecute.NewClient(ctx, ts.URL, "test-token")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if err := client.SetImagePullSecret(ctx, "shop", "web", "made-up"); err == nil || !strings.Contains(err.Error(), "needs a human") {
+		t.Fatalf("want the refusal, got: %v", err)
+	}
+	d, _ := clientset.AppsV1().Deployments("shop").Get(ctx, "web", metav1.GetOptions{})
+	if len(d.Spec.Template.Spec.ImagePullSecrets) != 0 {
+		t.Error("a refused call must not add anything")
+	}
+}
+
+func failedControlledPod(name string, phase corev1.PodPhase) *corev1.Pod {
+	yes := true
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: "shop", UID: types.UID("uid-" + name),
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "web-abc", UID: "rs-1", Controller: &yes}},
+		},
+		Status: corev1.PodStatus{Phase: phase},
+	}
+}
+
+// A real cleanup_failed_pod MCP round trip evicts the dead pod, with a UID
+// precondition, and only it. The fake clientset records an eviction as a create
+// on pods/eviction and does not remove the pod, so the call is what is asserted.
+func TestClient_CleanupFailedPod_EvictsTheFailedPod(t *testing.T) {
+	ctx := context.Background()
+	clientset := fake.NewSimpleClientset(failedControlledPod("web-abc-1", corev1.PodFailed), failedControlledPod("web-abc-2", corev1.PodRunning))
+	ts := startTestServer(t, "test-token", clientset)
+	client, err := mcpexecute.NewClient(ctx, ts.URL, "test-token")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if err := client.CleanupFailedPod(ctx, "shop", "web-abc-1"); err != nil {
+		t.Fatalf("CleanupFailedPod: %v", err)
+	}
+	var evicted []*policyv1.Eviction
+	for _, a := range clientset.Actions() {
+		if a.GetResource().Resource == "pods" && a.GetVerb() == "delete" {
+			t.Errorf("a direct pod delete was made: %v", a)
+		}
+		if c, ok := a.(k8stesting.CreateAction); ok && a.GetSubresource() == "eviction" {
+			evicted = append(evicted, c.GetObject().(*policyv1.Eviction))
+		}
+	}
+	if len(evicted) != 1 || evicted[0].Name != "web-abc-1" ||
+		evicted[0].DeleteOptions == nil || evicted[0].DeleteOptions.Preconditions == nil ||
+		evicted[0].DeleteOptions.Preconditions.UID == nil || *evicted[0].DeleteOptions.Preconditions.UID != "uid-web-abc-1" {
+		t.Fatalf("evictions = %+v, want exactly one for web-abc-1 with its UID precondition", evicted)
+	}
+}
+
+// The executor's refusal (a Running pod) reaches the caller and nothing is evicted.
+func TestClient_CleanupFailedPod_SurfacesTheRefusal(t *testing.T) {
+	ctx := context.Background()
+	clientset := fake.NewSimpleClientset(failedControlledPod("web-abc-2", corev1.PodRunning))
+	ts := startTestServer(t, "test-token", clientset)
+	client, err := mcpexecute.NewClient(ctx, ts.URL, "test-token")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if err := client.CleanupFailedPod(ctx, "shop", "web-abc-2"); err == nil || !strings.Contains(err.Error(), "not Failed") {
+		t.Fatalf("want the refusal, got: %v", err)
+	}
+	for _, a := range clientset.Actions() {
+		if a.GetVerb() != "get" && a.GetVerb() != "list" {
+			t.Errorf("a refused call must write nothing, saw %s %s", a.GetVerb(), a.GetResource().Resource)
+		}
+	}
+}
+
+// Already gone is a success, so a retry is safe.
+func TestClient_CleanupFailedPod_AGonePodIsASuccess(t *testing.T) {
+	ctx := context.Background()
+	ts := startTestServer(t, "test-token", fake.NewSimpleClientset())
+	client, err := mcpexecute.NewClient(ctx, ts.URL, "test-token")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if err := client.CleanupFailedPod(ctx, "shop", "web-abc-1"); err != nil {
+		t.Errorf("a gone pod must succeed, got %v", err)
 	}
 }

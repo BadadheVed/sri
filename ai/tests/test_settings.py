@@ -162,3 +162,43 @@ def test_the_nats_token_is_not_in_repr_or_str():
     s = _with_nats_token(nats_token="shared-nats-token")
     assert "shared-nats-token" not in repr(s)
     assert "shared-nats-token" not in str(s)
+
+
+def _required_env(monkeypatch):
+    for key, val in {
+        "NATS_URL": "n", "BACKEND_CALLBACK_URL": "b", "DIAGNOSIS_CALLBACK_TOKEN": "d",
+        "MCP_READONLY_URL": "m", "MCP_READONLY_TOKEN": "t",
+        "LLM_PROVIDER": "anthropic", "LLM_API_KEY": "k", "LLM_MODEL": "claude-sonnet-4-5",
+    }.items():
+        monkeypatch.setenv(key, val)
+
+
+def test_callback_timeout_defaults_above_the_backends_verify_wait(monkeypatch):
+    _required_env(monkeypatch)
+    monkeypatch.delenv("CALLBACK_TIMEOUT_SECONDS", raising=False)
+    # The backend answers the callback only after execute + verify, and verify
+    # waits up to VERIFY_TIMEOUT_SECONDS (default 60), so this must stay above it.
+    assert Settings().callback_timeout_seconds == 130.0
+
+
+def test_callback_timeout_reads_the_environment_and_must_be_positive(monkeypatch):
+    _required_env(monkeypatch)
+    monkeypatch.setenv("CALLBACK_TIMEOUT_SECONDS", "200")
+    assert Settings().callback_timeout_seconds == 200.0
+    monkeypatch.setenv("CALLBACK_TIMEOUT_SECONDS", "0")
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_diagnosis_timeout_defaults_to_five_minutes_and_can_be_overridden(monkeypatch):
+    monkeypatch.delenv("DIAGNOSIS_TIMEOUT_SECONDS", raising=False)
+    assert Settings(**_REQUIRED).diagnosis_timeout_seconds == 300.0
+    monkeypatch.setenv("DIAGNOSIS_TIMEOUT_SECONDS", "240")
+    assert Settings(**_REQUIRED).diagnosis_timeout_seconds == 240.0
+
+
+@pytest.mark.parametrize("value", ["0", "inf"])
+def test_diagnosis_timeout_must_be_positive_and_finite(monkeypatch, value):
+    monkeypatch.setenv("DIAGNOSIS_TIMEOUT_SECONDS", value)
+    with pytest.raises(ValidationError):
+        Settings(**_REQUIRED)

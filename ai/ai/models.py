@@ -49,3 +49,8 @@ class Diagnosis(BaseModel):
     recommended_action: str  # constrained to the vocabulary in analyze.ValidActions by investigate.py
     confidence: float
     action_params: dict[str, Any] = Field(default_factory=dict)
+    # Plain-language explanation, set by the rule analyzers that answer
+    # without the model (PodEvicted). Sent in the callback body; the backend
+    # trims it, caps it at 500 characters and writes it to the
+    # diagnosis_no_action audit entry. "" when there is none.
+    summary: str = ""

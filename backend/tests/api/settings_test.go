@@ -121,7 +121,8 @@ type permissionsJSON struct {
 		Name    string `json:"name"`
 		Enabled bool   `json:"enabled"`
 	} `json:"read_tools"`
-	SafetyFloor []string `json:"safety_floor"`
+	SafetyFloor       []string `json:"safety_floor"`
+	ReadToolsEnforced bool     `json:"read_tools_enforced"`
 }
 
 func (p permissionsJSON) action(name string) (enabled bool, effective string) {
@@ -148,7 +149,7 @@ func TestPermissions_GetShapeForAnyRole(t *testing.T) {
 	for name, who := range map[string]func(string, string, any, ...reqOpt) *httptest.ResponseRecorder{"admin": e.asAdmin, "viewer": e.asViewer} {
 		w := who("GET", "/settings/permissions", nil)
 		mustStatus(t, w, http.StatusOK)
-		wantKeys(t, name+" permissions", w.Body.Bytes(), "actions", "read_tools", "safety_floor")
+		wantKeys(t, name+" permissions", w.Body.Bytes(), "actions", "read_tools", "read_tools_enforced", "safety_floor")
 		raw := rawObject(t, w.Body.Bytes())
 		var first map[string]any
 		var arr []map[string]any
@@ -193,6 +194,42 @@ func TestPermissions_GetShapeForAnyRole(t *testing.T) {
 	}
 }
 
+// read_tools_enforced tells the page whether the read-tool switches reach ai/:
+// they do only when the backend serves /internal/runtime-config, which needs
+// RUNTIME_CONFIG_TOKEN. It is a boolean on the wire, for every role, on GET and
+// on the body a PUT answers with.
+func TestPermissions_ReadToolsEnforcedReportsWhetherTheSwitchesAreInEffect(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []func(*productCfg)
+		want bool
+	}{
+		{"no runtime-config token (the Helm default)", nil, false},
+		{"runtime-config token configured", []func(*productCfg){func(c *productCfg) { c.envPresence = settingsvc.EnvPresence{RuntimeConfigToken: true} }}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newProductEnv(t, tc.opts...)
+			for name, who := range map[string]func(string, string, any, ...reqOpt) *httptest.ResponseRecorder{"admin": e.asAdmin, "viewer": e.asViewer} {
+				w := who("GET", "/settings/permissions", nil)
+				mustStatus(t, w, http.StatusOK)
+				var raw map[string]any
+				if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+					t.Fatal(err)
+				}
+				got, ok := raw["read_tools_enforced"].(bool)
+				if !ok || got != tc.want {
+					t.Errorf("%s GET read_tools_enforced = %v (%T), want boolean %v; body %s", name, raw["read_tools_enforced"], raw["read_tools_enforced"], tc.want, w.Body)
+				}
+			}
+			put := e.asAdmin("PUT", "/settings/permissions", map[string]any{"enabled_actions": []string{}, "enabled_read_tools": []string{"describe_pod"}})
+			mustStatus(t, put, http.StatusOK)
+			if p := decode[permissionsJSON](t, put); p.ReadToolsEnforced != tc.want {
+				t.Errorf("PUT answer read_tools_enforced = %v, want %v", p.ReadToolsEnforced, tc.want)
+			}
+		})
+	}
+}
+
 func TestPermissions_PutSwitchesNamedActionsOnAndTheRestOff(t *testing.T) {
 	e := newProductEnv(t)
 	acts := policy.RemediationActions()
@@ -200,7 +237,7 @@ func TestPermissions_PutSwitchesNamedActionsOnAndTheRestOff(t *testing.T) {
 	body := map[string]any{"enabled_actions": []string{acts[0], acts[2]}, "enabled_read_tools": []string{tools[1]}}
 	w := e.asAdmin("PUT", "/settings/permissions", body)
 	mustStatus(t, w, http.StatusOK)
-	wantKeys(t, "put response", w.Body.Bytes(), "actions", "read_tools", "safety_floor")
+	wantKeys(t, "put response", w.Body.Bytes(), "actions", "read_tools", "read_tools_enforced", "safety_floor")
 	p := decode[permissionsJSON](t, w)
 	for i, a := range acts {
 		on, eff := p.action(a)
@@ -255,7 +292,7 @@ func TestPermissions_ApprovalOnlyActionIsNeverEffectiveAuto(t *testing.T) {
 		t.Errorf("loosen_probes effective in auto mode = %q (enabled %v), want approval", eff, on)
 	}
 	for _, a := range p.Actions {
-		if a.ApprovalOnly != (a.Name == "loosen_probes") {
+		if a.ApprovalOnly != (a.Name == "loosen_probes" || a.Name == "suspend_cronjob" || a.Name == "set_image_pull_secret") {
 			t.Errorf("%s approval_only = %v", a.Name, a.ApprovalOnly)
 		}
 	}

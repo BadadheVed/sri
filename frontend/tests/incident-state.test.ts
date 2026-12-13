@@ -13,6 +13,7 @@ import {
   incidentsHref,
   parseIncidentQuery,
   parseWindow,
+  humaniseOutcome,
 } from "@/lib/incident-state";
 import type { IncidentDetail } from "@/lib/types";
 
@@ -30,12 +31,13 @@ describe("incidentDisplay", () => {
   };
   const approved = { action_id: "a1", decision: "approved", decided_by: "ada@example.com", decided_at: "2026-11-12T10:00:20Z" };
 
-  it("says approved, not run when an approved fix never executed", () => {
+  it("says approved, running while an approved fix has not finished", () => {
     const display = incidentDisplay(incident({ state: "executing", actions: [held], approvals: [approved] }));
     expect(display).toEqual({
-      label: "Approved, not run",
-      tone: "warn",
-      note: "SAGE recorded the approval but does not run held fixes on its own yet.",
+      label: "Approved, running",
+      tone: "info",
+      note:
+        "Approved on Slack; SAGE is running the fix. If this stays here for more than a few minutes, the backend may have restarted before running it; check the audit log and trigger it again.",
     });
   });
 
@@ -182,6 +184,11 @@ describe("humaniseEventName", () => {
     ["diagnosis_no_action", "Diagnosis recommended no action"],
     ["dispatch_failed", "Could not dispatch for diagnosis"],
     ["diagnosis_orphaned", "Diagnosis arrived after a restart"],
+    ["action_not_applicable", "Refused: this fix does not fit this incident, nothing was run"],
+    ["approval_granted", "Approval granted on Slack"],
+    ["approval_choice_rejected", "Approve click refused: no valid pull secret was picked, nothing was run"],
+    ["approval_no_choices", "No pull secret to offer, so nothing was asked or run"],
+    ["failed_pod_evidence", "Read the pod's status and saved it to the audit log"],
   ])("%s reads %s", (name, text) => {
     expect(humaniseEventName(name)).toBe(text);
   });
@@ -190,6 +197,18 @@ describe("humaniseEventName", () => {
     expect(humaniseEventName("slack_posted")).toBe("Slack posted");
     expect(humaniseEventName("x")).toBe("X");
     expect(humaniseEventName("")).toBe("Event");
+  });
+});
+
+describe("humaniseOutcome", () => {
+  it.each([
+    ["contained", "Contained, not fixed"],
+    ["not_executed", "Not executed: SAGE stopped before or while running it; check the cluster"],
+    ["unverified", "Could not be confirmed: it may or may not have run"],
+    ["resolved", "resolved"],
+    ["Deployment rolled back and healthy", "Deployment rolled back and healthy"],
+  ])("%s reads %s", (outcome, text) => {
+    expect(humaniseOutcome(outcome)).toBe(text);
   });
 });
 

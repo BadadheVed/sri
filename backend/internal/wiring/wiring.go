@@ -55,9 +55,10 @@ func NewProduct(ctx context.Context, cfg settings.Settings, st store.Full, box *
 	svc := settingsvc.New(st, box, holder,
 		settingsvc.Defaults{Mode: cfg.Mode, MaxAuto: policy.DefaultMaxAuto},
 		settingsvc.EnvPresence{
-			LLMKey:         cfg.LLMKeyInEnv,
-			LangfuseSecret: cfg.LangfuseSecretInEnv,
-			SlackChannel:   cfg.SlackApprovalChannel,
+			LLMKey:             cfg.LLMKeyInEnv,
+			LangfuseSecret:     cfg.LangfuseSecretInEnv,
+			SlackChannel:       cfg.SlackApprovalChannel,
+			RuntimeConfigToken: cfg.RuntimeConfigToken != "",
 		},
 		settingsvc.SlackEnv{Token: cfg.SlackBotToken, SigningSecret: cfg.SlackSigningSecret, Channel: cfg.SlackApprovalChannel},
 	)

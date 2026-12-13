@@ -80,6 +80,20 @@ func (s *PostgresStore) MarkVerified(ctx context.Context, actionID, outcome stri
 	return err
 }
 
+func (s *PostgresStore) MarkFailed(ctx context.Context, actionID, outcome string) error {
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE remediation_actions SET status = 'failed', outcome = $2 WHERE id = $1`,
+		actionID, outcome,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("unknown action id %q", actionID)
+	}
+	return nil
+}
+
 // WriteAudit records an event for incidentID; "" stores NULL, for events about
 // something SAGE could not tie to an incident (e.g. approval_context_lost).
 func (s *PostgresStore) WriteAudit(ctx context.Context, incidentID, eventType string, detail map[string]any) error {

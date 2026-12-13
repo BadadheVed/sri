@@ -20,6 +20,7 @@ export default async function PermissionsPage() {
     actions: permissions.data.actions ?? [],
     read_tools: permissions.data.read_tools ?? [],
     safety_floor: permissions.data.safety_floor ?? [],
+    read_tools_enforced: permissions.data.read_tools_enforced,
   }
   return <TrustLadder initial={data} mode={remediation.data.mode} />
 }

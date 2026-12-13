@@ -2,6 +2,7 @@
 package settings
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -71,6 +72,10 @@ type Settings struct {
 	// SettingsEncryptionKey (base64, 32 bytes) enables storing credentials
 	// entered in the UI. Optional: empty leaves credential storage off.
 	SettingsEncryptionKey string
+	// ApprovalTTL is how long a posted Slack approval can still be decided
+	// (APPROVAL_TTL, 1m to 168h, default 24h). Zero, which only a hand-built
+	// Settings has, means the reconciler's own default.
+	ApprovalTTL time.Duration
 	// ClusterName names the row for the cluster the backend runs in.
 	ClusterName string
 	// TrustedProxyCIDRs lists the peer ranges whose X-Forwarded-For the rate
@@ -88,17 +93,47 @@ type Settings struct {
 // thing between an internet visitor and the first admin account.
 const minSetupTokenLen = 16
 
+// The bounds of APPROVAL_TTL: long enough for a person to see the message,
+// short enough that a forgotten approval cannot be run a week later by surprise.
+const (
+	defaultApprovalTTL = 24 * time.Hour
+	minApprovalTTL     = time.Minute
+	maxApprovalTTL     = 168 * time.Hour
+)
+
+var errApprovalTTLRange = errors.New("APPROVAL_TTL must be a duration between 1m and 168h, such as 24h")
+
+// ParseApprovalTTL reads APPROVAL_TTL: a Go duration (24h, 90m) from 1m to
+// 168h, 24h when empty. Anything else is an error that names the variable.
+func ParseApprovalTTL(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return defaultApprovalTTL, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < minApprovalTTL || d > maxApprovalTTL {
+		return 0, errApprovalTTLRange
+	}
+	return d, nil
+}
+
 // Load reads Settings from the process environment and fails fast — the
 // caller is guaranteed either a fully-populated Settings or a process that
 // has already exited via os.Exit, so nothing downstream (Postgres
 // connection, HTTP server, watcher) can start against incomplete config.
 func Load() Settings {
+	approvalTTL, err := ParseApprovalTTL(getenv("APPROVAL_TTL", ""))
+	if err != nil {
+		slog.Error("invalid settings", "error", err)
+		os.Exit(1)
+	}
 	s := Settings{
 		DatabaseURL:            getenv("DATABASE_URL", ""),
 		Kubeconfig:             getenv("KUBECONFIG", ""),
 		Mode:                   gate.Mode(getenv("REMEDIATION_MODE", "manual")),
 		VerifyTimeout:          seconds(getenv("VERIFY_TIMEOUT_SECONDS", "60")),
 		CorrelationWindow:      seconds(getenv("CORRELATION_WINDOW_SECONDS", "60")),
+		ApprovalTTL:            approvalTTL,
 		SlackBotToken:          getenv("SLACK_BOT_TOKEN", ""),
 		SlackSigningSecret:     getenv("SLACK_SIGNING_SECRET", ""),
 		SlackApprovalChannel:   getenv("SLACK_APPROVAL_CHANNEL", "#sre-approvals"),
@@ -188,6 +223,9 @@ func (s Settings) Validate() error {
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required environment variables: %s", strings.Join(missing, ", "))
+	}
+	if s.ApprovalTTL != 0 && (s.ApprovalTTL < minApprovalTTL || s.ApprovalTTL > maxApprovalTTL) {
+		return errApprovalTTLRange
 	}
 	if s.SetupToken != "" && len(s.SetupToken) < minSetupTokenLen {
 		return fmt.Errorf("SETUP_TOKEN must be at least %d characters (or unset it to have the backend generate one)", minSetupTokenLen)

@@ -2,6 +2,7 @@
 package httpserver_test
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -90,15 +91,8 @@ func TestMetricsHub_DisconnectDetectedViaReadError(t *testing.T) {
 	waitForClientCount(t, hub, 0)
 }
 
-// TestMetricsHub_SlowClientDoesNotBlockOthers relies on real OS-level TCP
-// backpressure to force the deliberately non-reading client's buffer to
-// fill, which makes its exact timing environment-dependent — verified
-// stable (5+ consecutive runs) under plain `go test`, the project's actual
-// verification target. Under `go test -race`, the detector's own CPU
-// overhead can slow every goroutine (including the well-behaved "fast"
-// client) enough to distort the relative timing this test depends on; that
-// is instrumentation overhead skewing the test's timing assumptions, not a
-// real race (no data race is ever reported) or a hub bug.
+// TestMetricsHub_SlowClientDoesNotBlockOthers uses TCP backpressure to fill
+// the idle client's queue while the other client receives every broadcast.
 func TestMetricsHub_SlowClientDoesNotBlockOthers(t *testing.T) {
 	hub := httpserver.NewMetricsHub()
 	server := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
@@ -124,7 +118,7 @@ func TestMetricsHub_SlowClientDoesNotBlockOthers(t *testing.T) {
 	}
 	defer fast.Close()
 
-	fastReceived := make(chan struct{}, 20000)
+	fastReceived := make(chan struct{}, 1)
 	go func() {
 		for {
 			if _, _, err := fast.ReadMessage(); err != nil {
@@ -153,46 +147,28 @@ func TestMetricsHub_SlowClientDoesNotBlockOthers(t *testing.T) {
 	bigResult := histogramquantile.Result{Quantiles: bigQuantiles, RequestsPerSecond: 1}
 
 	const publishes = 500
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 	done := make(chan struct{})
 	go func() {
-		defer close(done)
 		for i := 0; i < publishes; i++ {
 			hub.Publish(key, bigResult)
-			// A real aggregation tick does real work (Poll, Aggregate) between
-			// successive Publish calls for different series — a true zero-gap
-			// tight loop is an unrealistic firehose that races against
-			// goroutine scheduling rather than exercising the hub's actual
-			// backpressure behavior under realistic load. This also gives the
-			// fast client's reader goroutine room to keep draining throughout.
-			time.Sleep(200 * time.Microsecond)
+			// Pace this fixture by fast-client delivery. The slow client's
+			// queue fills while the fast client continues draining, regardless
+			// of race-detector overhead on the WebSocket writer.
+			select {
+			case <-fastReceived:
+			case <-ctx.Done():
+				return
+			}
 		}
+		close(done)
 	}()
 
 	select {
 	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Publish loop did not finish within 10s — a slow client appears to be blocking the broadcast")
-	}
-
-	// The fast client must eventually receive most/all messages — proves
-	// it wasn't starved by the slow client. Delivery is asynchronous
-	// relative to the publish loop finishing, and the race detector's
-	// instrumentation overhead alone can multiply wall-clock time several
-	// times over, so this window is generous rather than tight — it's
-	// bounding "does it eventually arrive", not measuring latency.
-	count := 0
-	timeout := time.After(10 * time.Second)
-countLoop:
-	for count < publishes {
-		select {
-		case <-fastReceived:
-			count++
-		case <-timeout:
-			break countLoop
-		}
-	}
-	if count < publishes/2 {
-		t.Errorf("fast client received only %d/%d messages, want most of them", count, publishes)
+	case <-ctx.Done():
+		t.Fatal("the fast client did not receive every frame while the slow client was connected")
 	}
 
 	// The slow client should eventually be dropped by the hub once its

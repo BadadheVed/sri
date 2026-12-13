@@ -20,11 +20,14 @@ const api = jest.mocked(settingsApi)
 const manual: RemediationSettings = { mode: 'manual', max_auto_remediations: 5, source: 'default' }
 const SAVE = { name: 'Save changes' }
 
-function setup(initial: RemediationSettings = manual, { role = admin, enabled = ['restart_pod', 'rollback_deployment'] } = {}) {
+function setup(
+  initial: RemediationSettings = manual,
+  { role = admin, enabled = ['restart_pod', 'rollback_deployment'], alwaysAsk = [] as string[] } = {},
+) {
   const user = userEvent.setup()
   render(
     <Shell me={role}>
-      <RemediationForm initial={initial} enabledActions={enabled} />
+      <RemediationForm initial={initial} enabledActions={enabled} alwaysAskActions={alwaysAsk} />
     </Shell>,
   )
   return user
@@ -42,10 +45,16 @@ describe('RemediationForm', () => {
     expect(screen.getByRole('radio', { name: /Auto/ })).not.toBeChecked()
     expect(
       screen.getByText(
-        'SAGE diagnoses a failure, holds the fix and posts it to Slack. Approving in Slack is recorded, but a held fix does not run on its own yet.',
+        'SAGE diagnoses a failure and asks on Slack before every enabled fix; approving there runs it. The one exception is cleanup_failed_pod, which does nothing in manual mode.',
       ),
     ).toBeInTheDocument()
-    expect(screen.getByText('SAGE runs permitted fixes as soon as it diagnoses them.')).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'SAGE runs the enabled fixes as soon as it diagnoses them, except the ones that always ask on Slack first (loosen_probes, suspend_cronjob, set_image_pull_secret).',
+      ),
+    ).toBeInTheDocument()
+    // Approving does run the fix now: the old "recorded, does not run" claim is gone.
+    expect(screen.queryByText(/does not run on its own/)).not.toBeInTheDocument()
   })
 
   test('the limit field has its bounds and hint', () => {
@@ -139,6 +148,34 @@ describe('RemediationForm', () => {
       expect(dialog).toHaveTextContent(
         'The safety floor still applies: deleting volumes, scaling to zero and deleting a node always need a person.',
       )
+    })
+
+    test('approval-only actions are not listed as running without asking; they are listed as still asking', async () => {
+      const user = setup(manual, {
+        enabled: ['restart_pod', 'suspend_cronjob', 'set_image_pull_secret', 'cleanup_failed_pod'],
+        alwaysAsk: ['suspend_cronjob', 'set_image_pull_secret'],
+      })
+      await user.click(screen.getByRole('radio', { name: /Auto/ }))
+      await user.click(screen.getByRole('button', SAVE))
+      const dialog = await screen.findByRole('dialog')
+      expect(dialog).toHaveTextContent('SAGE will run these without asking.')
+      expect(dialog).toHaveTextContent('These still ask on Slack first, in auto mode too:')
+      const items = within(dialog).getAllByRole('listitem').map((li) => li.textContent)
+      // The ones that run by themselves come first, then the ones that still ask.
+      expect(items).toEqual(['restart_pod', 'cleanup_failed_pod', 'suspend_cronjob', 'set_image_pull_secret'])
+      const lists = within(dialog).getAllByRole('list')
+      expect(within(lists[0]).queryByText('suspend_cronjob')).not.toBeInTheDocument()
+      expect(within(lists[1]).getByText('suspend_cronjob')).toBeInTheDocument()
+    })
+
+    test('when every enabled action asks, it does not promise any will run without asking', async () => {
+      const user = setup(manual, { enabled: ['loosen_probes'], alwaysAsk: ['loosen_probes'] })
+      await user.click(screen.getByRole('radio', { name: /Auto/ }))
+      await user.click(screen.getByRole('button', SAVE))
+      const dialog = await screen.findByRole('dialog')
+      expect(dialog).toHaveTextContent('No enabled action will run without asking.')
+      expect(dialog).not.toHaveTextContent('SAGE will run these without asking.')
+      expect(dialog).toHaveTextContent('These still ask on Slack first, in auto mode too:')
     })
 
     test('says so when no action is enabled', async () => {

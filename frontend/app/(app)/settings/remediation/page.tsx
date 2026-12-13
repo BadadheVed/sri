@@ -15,6 +15,8 @@ export default async function RemediationPage() {
   if ('error' in remediation) return <LoadError status={remediation.error.status} reloadHref="/settings/remediation" />
   if ('error' in permissions) return <LoadError status={permissions.error.status} reloadHref="/settings/remediation" />
 
-  const enabled = (permissions.data.actions ?? []).filter((a) => a.enabled).map((a) => a.name)
-  return <RemediationForm initial={remediation.data} enabledActions={enabled} />
+  const on = (permissions.data.actions ?? []).filter((a) => a.enabled)
+  const enabled = on.map((a) => a.name)
+  const alwaysAsk = on.filter((a) => a.approval_only).map((a) => a.name)
+  return <RemediationForm initial={remediation.data} enabledActions={enabled} alwaysAskActions={alwaysAsk} />
 }

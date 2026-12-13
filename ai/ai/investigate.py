@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -11,7 +12,7 @@ from langgraph.errors import GraphRecursionError
 from langgraph.prebuilt import create_react_agent
 
 from ai.models import Diagnosis, PendingIncident
-from ai.prompts import PromptClient, allowed_actions, get_investigation_messages
+from ai.prompts import PromptClient, actions_for_incident, get_investigation_messages, model_actions
 from ai.toolguard import guard_tools
 from ai.usage import UsageMeter, sum_usage
 
@@ -49,7 +50,16 @@ async def investigate(
     consumer crash and redeliver the same incident forever). Token usage, as
     the provider reports it, is logged on one line and added to meter."""
     agent = create_react_agent(model, guard_tools(tools))
-    messages = get_investigation_messages(prompt_client, incident, [t.name for t in tools], enabled_actions)
+    # Only the enabled actions that fit this incident (a failed Job: only
+    # suspend_cronjob) are offered, and any other answer becomes "none".
+    offered = actions_for_incident(incident, enabled_actions)
+    tool_names = [t.name for t in tools]
+    if prompt_client is None:
+        messages = get_investigation_messages(None, incident, tool_names, offered)
+    else:
+        # A cold Langfuse cache can fetch over the network synchronously. Keep
+        # chat and NATS processing responsive while it waits or retries.
+        messages = await asyncio.to_thread(get_investigation_messages, prompt_client, incident, tool_names, offered)
     # Streamed (not ainvoke) so the state reached so far survives an aborted
     # run: the runaway investigation is the one whose spend matters most.
     state: dict[str, Any] | None = None
@@ -69,7 +79,7 @@ async def investigate(
         )
     finally:
         _record_usage(incident, state, meter)
-    return _parse_diagnosis(state["messages"][-1].content, enabled_actions)
+    return _parse_diagnosis(state["messages"][-1].content, offered)
 
 
 def _record_usage(incident: PendingIncident, state: dict[str, Any] | None, meter: UsageMeter | None) -> None:
@@ -138,6 +148,11 @@ def _validate_action_params(action: str, params: Any) -> dict[str, Any] | None:
     """
     if action in _NO_PARAM_ACTIONS:
         return {}
+    if action in ("suspend_cronjob", "set_image_pull_secret", "cleanup_failed_pod"):
+        # Accepted only with no params: the CronJob, Deployment or pod comes from
+        # the incident and the pull secret from a human's pick in Slack, and a
+        # model that names one (or anything else) is not trusted with it.
+        return {} if params is None or params == {} else None
     if not isinstance(params, dict):
         return None
     if action == "scale_deployment":
@@ -147,7 +162,7 @@ def _validate_action_params(action: str, params: Any) -> dict[str, Any] | None:
         # pass as replicas=1. Scale-to-zero is a human decision (it is what the
         # scale_to_zero safety-floor entry is for), so 0 is invalid here and the
         # whole diagnosis is clamped to "none"; backend/ checks the same range
-        # (and the scale-up bound against the live count) again.
+        # (and the one-step up and down bounds against the live count) again.
         if (
             not isinstance(replicas, int) or isinstance(replicas, bool)
             or not _SCALE_REPLICAS_MIN <= replicas <= _SCALE_REPLICAS_MAX
@@ -198,7 +213,8 @@ def _parse_diagnosis(text: str, enabled_actions: tuple[str, ...] | None = None) 
             return Diagnosis(failure_mode="unrecognized", recommended_action="none", confidence=0.0)
         data = json.loads(match.group(0))
         action = data.get("recommended_action")
-        if action not in (*allowed_actions(enabled_actions), "none"):
+        # model_actions: cleanup_failed_pod is a rule's answer, never the model's.
+        if action not in (*model_actions(enabled_actions), "none"):
             action = "none"
         params = _validate_action_params(action, data.get("action_params", {}))
         if params is None:

@@ -29,8 +29,10 @@ def test_seed_creates_chat_prompt_labeled_production():
     with patch("ai.seed_prompt.load_settings", return_value=_settings()), \
          patch("ai.seed_prompt.Langfuse", return_value=fake_client):
         seed()
-    fake_client.create_prompt.assert_called_once()
-    _, kwargs = fake_client.create_prompt.call_args
-    assert kwargs["name"] == "sage-investigation"
-    assert kwargs["type"] == "chat"
-    assert kwargs["labels"] == ["production"]
+    # The pod prompt and the failed-Job prompt, each from its own fallback.
+    calls = [c.kwargs for c in fake_client.create_prompt.call_args_list]
+    assert [c["name"] for c in calls] == ["sage-investigation", "sage-investigation-job"]
+    for kwargs in calls:
+        assert kwargs["type"] == "chat"
+        assert kwargs["labels"] == ["production"]
+    assert "Kubernetes Job (Kind Job)" in calls[1]["prompt"][0]["content"]

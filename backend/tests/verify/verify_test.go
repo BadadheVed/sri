@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"sre-platform/backend/internal/signal"
 	"sre-platform/backend/internal/verify"
 )
 
@@ -161,4 +162,37 @@ func TestCheckDeploymentRolledOut_ReturnsFalseImmediatelyWhenNameEmpty(t *testin
 
 func ptrInt32(v int32) *int32 {
 	return &v
+}
+
+// Signal labels double as the restart_pod verify selector, but the watcher
+// also puts SAGE-derived keys in them (pull_cause, job_name, cronjob_name)
+// that no pod carries; they must not narrow the selector to nothing.
+func TestCheckPodHealthy_IgnoresSageDerivedSignalLabels(t *testing.T) {
+	ctx := context.Background()
+	clientset := fake.NewSimpleClientset(readyPod("web-2", map[string]string{"app": "web"}))
+	labels := map[string]string{"app": "web", signal.LabelPullCause: "auth"}
+
+	healthy, err := verify.CheckPodHealthy(ctx, clientset, "default", labels, 2*time.Second, 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("CheckPodHealthy: %v", err)
+	}
+	if !healthy {
+		t.Error("expected the pull_cause label to be left out of the pod selector")
+	}
+}
+
+// A Job signal carries only derived labels; with them removed nothing is
+// left, which must stay "unverifiable", never an empty match-all selector.
+func TestCheckPodHealthy_OnlyDerivedLabelsIsUnverifiable(t *testing.T) {
+	ctx := context.Background()
+	clientset := fake.NewSimpleClientset(readyPod("unrelated", map[string]string{"app": "other"}))
+	labels := map[string]string{signal.LabelJobName: "nightly-1", signal.LabelCronJobName: "nightly"}
+
+	healthy, err := verify.CheckPodHealthy(ctx, clientset, "default", labels, 2*time.Second, 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("CheckPodHealthy: %v", err)
+	}
+	if healthy {
+		t.Error("expected false: only SAGE-derived labels must not become a match-all selector")
+	}
 }

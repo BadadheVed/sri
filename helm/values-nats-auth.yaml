@@ -11,8 +11,12 @@
 # ConfigMap. The backend and ai/ read NATS_TOKEN from the same Secret.
 #
 # secretKeyRef.name below is the chart's Secret for a release called "sage"
-# (<release>-secrets). With another release name, or with secrets.existingSecret,
-# change it to the Secret that holds NATS_TOKEN; a values file cannot compute it.
+# (sage-secrets). A values file cannot compute the name, so with another release
+# name (the Secret is then <release>-sage-secrets), or with secrets.existingSecret,
+# set it to the Secret that holds NATS_TOKEN:
+#   --set nats.container.env.NATS_TOKEN.valueFrom.secretKeyRef.name=<that Secret>
+# The chart refuses to render when it differs from the Secret this release has,
+# and the error names the value to set and the name it expects.
 nats:
   config:
     merge:

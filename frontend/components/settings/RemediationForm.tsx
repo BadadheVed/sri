@@ -5,6 +5,7 @@ import { AuthMessage } from '@/components/auth/AuthMessage'
 import { useShell } from '@/components/shell/ShellProvider'
 import { Button, Dialog, TextField } from '@/components/ui'
 import { ApiError, settings as settingsApi } from '@/lib/api'
+import { MODE_DESCRIPTIONS, autoSwitchPlan } from '@/lib/permissions'
 import type { RemediationMode, RemediationSettings } from '@/lib/types'
 import { ReadOnlyNotice } from './ReadOnlyNotice'
 import { settingsErrorMessage } from './settings-errors'
@@ -15,13 +16,12 @@ const MODES: { value: RemediationMode; title: string; description: string }[] = 
   {
     value: 'manual',
     title: 'Manual',
-    description:
-      'SAGE diagnoses a failure, holds the fix and posts it to Slack. Approving in Slack is recorded, but a held fix does not run on its own yet.',
+    description: MODE_DESCRIPTIONS.manual,
   },
   {
     value: 'auto',
     title: 'Auto',
-    description: 'SAGE runs permitted fixes as soon as it diagnoses them.',
+    description: MODE_DESCRIPTIONS.auto,
   },
 ]
 
@@ -37,9 +37,12 @@ type RemediationFormProps = {
   initial: RemediationSettings
   /** Names of the fix actions that are switched on, for the auto confirmation. */
   enabledActions: string[]
+  /** Which of those always ask on Slack, even in auto mode. */
+  alwaysAskActions?: string[]
 }
 
-export function RemediationForm({ initial, enabledActions }: RemediationFormProps) {
+export function RemediationForm({ initial, enabledActions, alwaysAskActions = [] }: RemediationFormProps) {
+  const plan = autoSwitchPlan(enabledActions, alwaysAskActions)
   const { isAdmin } = useShell()
   const id = useId()
   const [saved, setSaved] = useState(initial)
@@ -195,9 +198,11 @@ export function RemediationForm({ initial, enabledActions }: RemediationFormProp
         onClose={() => !saving && keepManual()}
         title="Switch to automatic remediation?"
         description={
-          enabledActions.length > 0
-            ? 'SAGE will run these without asking. The safety floor still applies: deleting volumes, scaling to zero and deleting a node always need a person.'
-            : 'No actions are enabled, so SAGE will not run any fix by itself. The safety floor still applies: deleting volumes, scaling to zero and deleting a node always need a person.'
+          enabledActions.length === 0
+            ? 'No actions are enabled, so SAGE will not run any fix by itself. The safety floor still applies: deleting volumes, scaling to zero and deleting a node always need a person.'
+            : plan.runs.length > 0
+              ? 'SAGE will run these without asking. The safety floor still applies: deleting volumes, scaling to zero and deleting a node always need a person.'
+              : 'No enabled action will run without asking. The safety floor still applies: deleting volumes, scaling to zero and deleting a node always need a person.'
         }
         actions={
           <>
@@ -210,14 +215,26 @@ export function RemediationForm({ initial, enabledActions }: RemediationFormProp
           </>
         }
       >
-        {enabledActions.length > 0 && (
+        {plan.runs.length > 0 && (
           <ul className="flex flex-col gap-1">
-            {enabledActions.map((name) => (
+            {plan.runs.map((name) => (
               <li key={name} className="font-mono text-sm">
                 {name}
               </li>
             ))}
           </ul>
+        )}
+        {plan.asks.length > 0 && (
+          <>
+            <p className="mt-3 text-sm">These still ask on Slack first, in auto mode too:</p>
+            <ul className="mt-1 flex flex-col gap-1">
+              {plan.asks.map((name) => (
+                <li key={name} className="font-mono text-sm">
+                  {name}
+                </li>
+              ))}
+            </ul>
+          </>
         )}
       </Dialog>
     </form>

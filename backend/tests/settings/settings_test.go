@@ -390,3 +390,67 @@ func TestSettings_RecordsPresenceOfSharedSecrets(t *testing.T) {
 		t.Fatalf("presence flags not set: %+v", s)
 	}
 }
+
+// APPROVAL_TTL is how long a posted Slack approval can be decided: a Go
+// duration, 24h by default, from 1m to 168h.
+func TestParseApprovalTTL(t *testing.T) {
+	for raw, want := range map[string]time.Duration{
+		"":          24 * time.Hour,
+		"24h":       24 * time.Hour,
+		"1m":        time.Minute,
+		"90m":       90 * time.Minute,
+		"168h":      168 * time.Hour,
+		" 12h ":     12 * time.Hour,
+		"1h30m":     90 * time.Minute,
+		"604800s":   168 * time.Hour,
+		"3600000ms": time.Hour,
+	} {
+		got, err := settings.ParseApprovalTTL(raw)
+		if err != nil || got != want {
+			t.Errorf("ParseApprovalTTL(%q) = %v, %v; want %v", raw, got, err, want)
+		}
+	}
+	for _, raw := range []string{"abc", "24", "0", "0s", "59s", "-1h", "168h1s", "169h", "1d", "1e3h", "NaN"} {
+		_, err := settings.ParseApprovalTTL(raw)
+		if err == nil {
+			t.Errorf("ParseApprovalTTL(%q) must be an error", raw)
+			continue
+		}
+		if !contains(err.Error(), "APPROVAL_TTL") || !contains(err.Error(), "1m") || !contains(err.Error(), "168h") {
+			t.Errorf("the error for %q must name the variable and the range, got: %v", raw, err)
+		}
+	}
+}
+
+func TestSettings_ApprovalTTLLoadsWithADefault(t *testing.T) {
+	setRequiredEnv(t)
+	if got := settings.Load().ApprovalTTL; got != 24*time.Hour {
+		t.Fatalf("ApprovalTTL defaults to %v, want 24h", got)
+	}
+	t.Setenv("APPROVAL_TTL", "6h")
+	if got := settings.Load().ApprovalTTL; got != 6*time.Hour {
+		t.Fatalf("ApprovalTTL = %v, want 6h", got)
+	}
+}
+
+// An unset ApprovalTTL (a Settings built by hand) is valid and means the
+// default; one that is set must be in range.
+func TestSettings_Validate_ApprovalTTLRange(t *testing.T) {
+	s := validSettings()
+	if err := s.Validate(); err != nil {
+		t.Fatalf("zero ApprovalTTL must validate, got %v", err)
+	}
+	for _, ttl := range []time.Duration{time.Minute, 24 * time.Hour, 168 * time.Hour} {
+		s.ApprovalTTL = ttl
+		if err := s.Validate(); err != nil {
+			t.Errorf("ApprovalTTL %v must validate, got %v", ttl, err)
+		}
+	}
+	for _, ttl := range []time.Duration{time.Second, 59 * time.Second, -time.Hour, 169 * time.Hour} {
+		s.ApprovalTTL = ttl
+		err := s.Validate()
+		if err == nil || !contains(err.Error(), "APPROVAL_TTL") {
+			t.Errorf("ApprovalTTL %v must fail naming APPROVAL_TTL, got %v", ttl, err)
+		}
+	}
+}

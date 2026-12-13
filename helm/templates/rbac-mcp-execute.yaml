@@ -14,7 +14,11 @@ metadata:
 # on pods at all), and can patch/update deployments. Note: 'update' on
 # deployments (not just 'patch') is required by rollback_deployment, which
 # replaces the entire spec.template rather than using merge-patch semantics;
-# rollout_restart only needs 'patch'. Even if the
+# rollout_restart only needs 'patch'. suspend_cronjob patches CronJobs and only
+# reads Jobs. set_image_pull_secret patches a Deployment's imagePullSecrets
+# after re-listing the pull secret NAMES Pods and ServiceAccounts in the
+# namespace already use; it never reads a Secret (no rule here names secrets).
+# Even if the
 # application-level gate had a bug, this ClusterRole is the hard stop.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -25,7 +29,14 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get"]
+    verbs: ["get", "list"]
+  # set_image_pull_secret's candidate check: imagePullSecrets names on
+  # ServiceAccounts (and on pods, above). Never secrets.
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get", "list"]
+  # restart_pod and cleanup_failed_pod (a Failed, controller-owned pod, with a
+  # UID precondition on the Eviction) both use the Eviction API; no delete verb.
   - apiGroups: [""]
     resources: ["pods/eviction"]
     verbs: ["create"]
@@ -38,6 +49,15 @@ rules:
   - apiGroups: ["apps"]
     resources: ["deployments/scale"]
     verbs: ["get", "update"]
+  # suspend_cronjob: read the failed Job's owner and the CronJob's own Jobs
+  # (the 3-failed-runs guard), then merge-patch spec.suspend on the CronJob.
+  # No Job is ever changed, and nothing here can delete or create.
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]
+    verbs: ["get", "patch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

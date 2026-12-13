@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,6 +40,11 @@ type policyHarness struct {
 	slackBodies []string
 	server      *httptest.Server
 	seq         int
+
+	clientset *fake.Clientset
+	mode      gate.Mode
+	// slackDown makes the fake chat.postMessage answer {"ok":false}.
+	slackDown atomic.Bool
 }
 
 func newPolicyHarness(t *testing.T, mode gate.Mode) *policyHarness {
@@ -47,6 +53,7 @@ func newPolicyHarness(t *testing.T, mode gate.Mode) *policyHarness {
 		store:     store.NewMemoryStore(),
 		restarter: newCountingRestarter(),
 		publisher: &fakePublisher{},
+		mode:      mode,
 	}
 	h.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		body, _ := io.ReadAll(req.Body)
@@ -54,6 +61,10 @@ func newPolicyHarness(t *testing.T, mode gate.Mode) *policyHarness {
 		h.slackBodies = append(h.slackBodies, string(body))
 		h.slackMu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
+		if h.slackDown.Load() {
+			w.Write([]byte(`{"ok":false,"error":"boom"}`))
+			return
+		}
 		w.Write([]byte(`{"ok":true,"ts":"1"}`))
 	}))
 	t.Cleanup(h.server.Close)
@@ -76,8 +87,31 @@ func newPolicyHarness(t *testing.T, mode gate.Mode) *policyHarness {
 	h.restarter.deploymentName = "worker"
 
 	h.slack = slackClient
-	h.r = reconcile.New(h.store, h.restarter, h.publisher, slackClient, clientset, mode, 60*time.Second, 200*time.Millisecond)
+	h.clientset = clientset
+	h.r = h.newReconciler()
 	return h
+}
+
+// newReconciler builds one more reconciler on the same store, Slack, remediator
+// and cluster: what a restarted backend looks like.
+func (h *policyHarness) newReconciler() *reconcile.Reconciler {
+	return reconcile.New(h.store, h.restarter, h.publisher, h.slack, h.clientset, h.mode, 60*time.Second, 200*time.Millisecond)
+}
+
+// decide settles one click and waits for the remediation it may have started.
+func (h *policyHarness) decide(actionID, by, decision string) slackapproval.DecisionOutcome {
+	return h.decideOn(h.r, actionID, by, decision)
+}
+
+func (h *policyHarness) decideOn(r *reconcile.Reconciler, actionID, by, decision string) slackapproval.DecisionOutcome {
+	return h.decideChoosing(r, actionID, by, decision, "")
+}
+
+// decideChoosing is decideOn with the dropdown value the click carried.
+func (h *policyHarness) decideChoosing(r *reconcile.Reconciler, actionID, by, decision, chosen string) slackapproval.DecisionOutcome {
+	out := r.Decide(context.Background(), actionID, by, decision, chosen)
+	r.Wait()
+	return out
 }
 
 func (h *policyHarness) slackTexts() []string {
@@ -130,7 +164,7 @@ func (h *policyHarness) executed() int {
 	for _, c := range h.restarter.counts {
 		n += c
 	}
-	n += len(h.restarter.scaled) + len(h.restarter.patched) + len(h.restarter.loosened)
+	n += len(h.restarter.scaled) + len(h.restarter.patched) + len(h.restarter.loosened) + len(h.restarter.suspended) + len(h.restarter.pullSecrets) + len(h.restarter.cleaned)
 	for _, c := range h.restarter.rolledBack {
 		n += c
 	}

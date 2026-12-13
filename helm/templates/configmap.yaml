@@ -9,7 +9,12 @@ metadata:
 data:
   REMEDIATION_MODE: {{ include "sage.validatedMode" . | quote }}
   VERIFY_TIMEOUT_SECONDS: {{ .Values.timeouts.verifySeconds | quote }}
+  DIAGNOSIS_TIMEOUT_SECONDS: {{ .Values.timeouts.diagnosisSeconds | quote }}
+  # ai/ waits this long for the diagnosis callback, which the backend answers only
+  # after execute + verify, so it is the verify wait plus 70 s of headroom.
+  CALLBACK_TIMEOUT_SECONDS: {{ add (int .Values.timeouts.verifySeconds) 70 | quote }}
   CORRELATION_WINDOW_SECONDS: {{ .Values.timeouts.correlationWindowSeconds | quote }}
+  APPROVAL_TTL: {{ .Values.approvalTtl | default "24h" | quote }}
   SLACK_APPROVAL_CHANNEL: {{ .Values.slack.approvalChannel | quote }}
   BACKEND_HTTP_ADDR: {{ printf ":%d" (int .Values.backend.port) | quote }}
   MCP_EXECUTE_ADDR: {{ printf ":%d" (int .Values.mcpExecute.port) | quote }}

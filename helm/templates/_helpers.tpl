@@ -216,7 +216,13 @@ cannot switch another chart's values, so the server half lives in
 values-nats-auth.yaml. A token the server does not require is sent for nothing;
 a server that requires one nobody was given refuses every client. An external
 NATS (nats.enabled=false) is outside this chart, and with secrets.existingSecret
-the token is in the admin's Secret, so neither is checked.
+the token is in the admin's Secret, so the token itself is not checked there.
+
+When the overlay is in use the NATS pod must also read the token from the Secret
+this release actually has (sage.secretName: <release>-sage-secrets, or
+secrets.existingSecret). The overlay can only hard-code the name for a release
+called "sage", and a pod that references a missing Secret never starts, which
+takes incidents and chat down together, so the names are compared here.
 */}}
 {{- define "sage.natsAuthCheck" -}}
 {{- if .Values.nats.enabled -}}
@@ -227,6 +233,13 @@ the token is in the admin's Secret, so neither is checked.
 {{- end -}}
 {{- if and $required (not .Values.natsToken) (not .Values.secrets.existingSecret) -}}
 {{- fail "the bundled NATS requires a token (helm/values-nats-auth.yaml) but natsToken is empty: set natsToken, or secrets.existingSecret with NATS_TOKEN in it" -}}
+{{- end -}}
+{{- if $required -}}
+{{- $want := include "sage.secretName" . -}}
+{{- $have := dig "container" "env" "NATS_TOKEN" "valueFrom" "secretKeyRef" "name" "" .Values.nats -}}
+{{- if ne $have $want -}}
+{{- fail (printf "the NATS pod reads NATS_TOKEN from Secret %q (helm/values-nats-auth.yaml), but this release's Secret is %q: add --set nats.container.env.NATS_TOKEN.valueFrom.secretKeyRef.name=%s" $have $want $want) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

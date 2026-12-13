@@ -30,6 +30,7 @@ def test_diagnosis_serializes_to_expected_json_keys():
         "recommended_action": "restart_pod",
         "confidence": 0.9,
         "action_params": {},
+        "summary": "",
     }
 
 
@@ -73,3 +74,10 @@ def test_pending_incident_handles_missing_signals_key():
     incident = PendingIncident.model_validate_json(raw)
     assert incident.incident_id == "incident-3"
     assert incident.signals == []
+
+
+def test_diagnosis_summary_is_sent_in_the_callback_body():
+    # The backend's diagnosisRequest takes an optional summary (trimmed, capped
+    # at 500 characters) and writes it to the diagnosis_no_action audit entry.
+    diag = Diagnosis(failure_mode="PodEvicted", recommended_action="none", confidence=0.9, summary="Pod was evicted.")
+    assert diag.model_dump()["summary"] == "Pod was evicted."

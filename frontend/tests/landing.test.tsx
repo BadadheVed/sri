@@ -183,7 +183,7 @@ describe('landing page', () => {
       ).toBeInTheDocument()
       expect(
         screen.getByText(
-          'Restart, scale, patch resources or roll back, then SAGE checks that the cluster recovered.',
+          'Restart, scale, roll back, relax probes and more (see Settings, Permissions), then SAGE checks that the cluster recovered.',
         ),
       ).toBeInTheDocument()
       expect(

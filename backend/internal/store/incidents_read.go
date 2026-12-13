@@ -6,9 +6,8 @@ import (
 	"time"
 )
 
-// Derived incident states. The database stores an incident status and the
-// facts about its remediation actions; what an operator sees is derived from
-// both by DeriveState, which every IncidentReader uses.
+// Derived incident states. An incident's state comes from its stored status
+// and the facts about its latest remediation action.
 const (
 	StateDiagnosing       = "diagnosing"
 	StateNoAction         = "no_action"
@@ -87,8 +86,8 @@ type IncidentReader interface {
 }
 
 // DeriveState turns an incident's status and its latest remediation action
-// into the single state shown to operators. Both stores call it, so the
-// in-memory fake cannot disagree with Postgres. latest is nil when the
+// into the single state shown to operators. The Postgres CASE in
+// incidentStateJoinsSQL mirrors these rules. latest is nil when the
 // incident has no action; hasApproval means the action's latest approval
 // decision is "approved", denied that it is "denied".
 func DeriveState(status string, latest *ActionRow, hasApproval bool, denied bool) string {
@@ -105,6 +104,15 @@ func DeriveState(status string, latest *ActionRow, hasApproval bool, denied bool
 	case latest.Outcome == "resolved":
 		return StateResolved
 	case latest.Outcome == "unresolved":
+		return StateUnresolved
+	case latest.Outcome == "contained":
+		// suspend_cronjob stopped new Jobs but fixed nothing: still open for a
+		// person, with no state of its own.
+		return StateUnresolved
+	case latest.Outcome == "not_executed", latest.Outcome == "unverified":
+		// The executor refused the action, or it ran and could not be verified
+		// (reconcile.executeAndVerify): a person has to look, so it is not
+		// "executing" forever.
 		return StateUnresolved
 	case latest.ExecutedAt != nil:
 		return StateExecuting // executed, verification still running

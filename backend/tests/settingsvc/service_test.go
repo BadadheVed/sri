@@ -13,7 +13,7 @@ import (
 	"sre-platform/backend/internal/settingsvc"
 )
 
-var allActions = []string{"restart_pod", "scale_deployment", "patch_resources", "rollback_deployment", "rollout_restart", "loosen_probes"}
+var allActions = []string{"restart_pod", "scale_deployment", "patch_resources", "rollback_deployment", "rollout_restart", "loosen_probes", "suspend_cronjob", "set_image_pull_secret", "cleanup_failed_pod"}
 
 func enabledNames(p policy.Policy) []string {
 	var out []string
@@ -132,8 +132,12 @@ func TestLoadPolicy_CorruptOrInvalidStoredValuesFailClosed(t *testing.T) {
 						t.Errorf("Remediation() = %+v, want what is enforced: manual/4 from the stored row", r)
 					}
 					for _, a := range perms.Actions {
-						if a.Effective != "approval" {
-							t.Errorf("%s effective = %s, want approval", a.Name, a.Effective)
+						want := "approval"
+						if a.Name == "cleanup_failed_pod" {
+							want = "disabled" // never asks, so manual mode means it does nothing
+						}
+						if a.Effective != want {
+							t.Errorf("%s effective = %s, want %s", a.Name, a.Effective, want)
 						}
 					}
 				case "permissions":
@@ -212,9 +216,9 @@ func TestSetPermissions_RepairsAnInvalidStoredRow(t *testing.T) {
 	if got := enabledNames(f.holder.Snapshot()); !reflect.DeepEqual(got, []string{"restart_pod"}) {
 		t.Errorf("enabled = %v", got)
 	}
-	want := `{"actions_added":["restart_pod"],"actions_removed":[],"read_tools_added":[],"read_tools_removed":["cluster_overview","describe_deployment","get_pod_events","get_pod_logs","list_deployments","list_namespaces","list_nodes","list_pods"]}`
+	want := `{"actions_added":["restart_pod"],"actions_removed":[],"read_tools_added":[],"read_tools_removed":["cluster_overview","describe_cronjob","describe_deployment","get_pod_events","get_pod_logs","list_deployments","list_namespaces","list_nodes","list_pods","list_pull_secret_candidates"]}`
 	// Read tools were all enabled while the row was unreadable, so narrowing
-	// them to describe_pod removes the other eight.
+	// them to describe_pod removes the other nine.
 	if got := mustJSON(t, f.mem.AuditEntries[0].Detail); got != want {
 		t.Errorf("audit detail\n got %s\nwant %s", got, want)
 	}
@@ -492,11 +496,12 @@ func TestPermissions_Defaults(t *testing.T) {
 		names = append(names, a.Name)
 		// An approval-only action still asks in auto mode.
 		wantEffective := "auto"
-		if a.Name == "loosen_probes" {
+		approvalOnly := a.Name == "loosen_probes" || a.Name == "suspend_cronjob" || a.Name == "set_image_pull_secret"
+		if approvalOnly {
 			wantEffective = "approval"
 		}
-		if !a.Enabled || a.Effective != wantEffective || a.ApprovalOnly != (a.Name == "loosen_probes") {
-			t.Errorf("default action %+v, want enabled, %s in auto mode, approval_only only for loosen_probes", a, wantEffective)
+		if !a.Enabled || a.Effective != wantEffective || a.ApprovalOnly != approvalOnly {
+			t.Errorf("default action %+v, want enabled, %s in auto mode, approval_only only for loosen_probes and suspend_cronjob", a, wantEffective)
 		}
 	}
 	if !reflect.DeepEqual(names, allActions) {
@@ -509,7 +514,7 @@ func TestPermissions_Defaults(t *testing.T) {
 			t.Errorf("read tool %s should default to enabled", rt.Name)
 		}
 	}
-	if want := []string{"get_pod_logs", "get_pod_events", "describe_pod", "describe_deployment", "cluster_overview", "list_namespaces", "list_pods", "list_deployments", "list_nodes"}; !reflect.DeepEqual(tools, want) {
+	if want := []string{"get_pod_logs", "get_pod_events", "describe_pod", "describe_deployment", "describe_cronjob", "list_pull_secret_candidates", "cluster_overview", "list_namespaces", "list_pods", "list_deployments", "list_nodes"}; !reflect.DeepEqual(tools, want) {
 		t.Errorf("read tools = %v, want %v", tools, want)
 	}
 	if !reflect.DeepEqual(p.SafetyFloor, gate.SafetyFloorActions()) {
@@ -526,14 +531,53 @@ func TestPermissions_WireShape(t *testing.T) {
 		`{"name":"patch_resources","label":"Raise CPU or memory limits","enabled":true,"effective":"approval","approval_only":false},` +
 		`{"name":"rollback_deployment","label":"Return a deployment to its previous revision","enabled":true,"effective":"approval","approval_only":false},` +
 		`{"name":"rollout_restart","label":"Restart all pods of a deployment, one batch at a time","enabled":true,"effective":"approval","approval_only":false},` +
-		`{"name":"loosen_probes","label":"Relax a deployment's health-check timing (always asks first)","enabled":true,"effective":"approval","approval_only":true}],` +
+		`{"name":"loosen_probes","label":"Relax a deployment's health-check timing (always asks first)","enabled":true,"effective":"approval","approval_only":true},` +
+		`{"name":"suspend_cronjob","label":"Pause a CronJob whose last 3 runs all failed, so it starts no new ones (always asks first)","enabled":true,"effective":"approval","approval_only":true},` +
+		`{"name":"set_image_pull_secret","label":"Add an existing image pull secret, which you pick in Slack, to a deployment (always asks first)","enabled":true,"effective":"approval","approval_only":true},` +
+		`{"name":"cleanup_failed_pod","label":"Remove a pod left behind in Failed state after eviction (never a running pod, never one without a controller)","enabled":true,"effective":"disabled","approval_only":false}],` +
 		`"read_tools":[{"name":"get_pod_logs","enabled":true},{"name":"get_pod_events","enabled":true},` +
-		`{"name":"describe_pod","enabled":true},{"name":"describe_deployment","enabled":true},` +
+		`{"name":"describe_pod","enabled":true},{"name":"describe_deployment","enabled":true},{"name":"describe_cronjob","enabled":true},{"name":"list_pull_secret_candidates","enabled":true},` +
 		`{"name":"cluster_overview","enabled":true},{"name":"list_namespaces","enabled":true},` +
 		`{"name":"list_pods","enabled":true},{"name":"list_deployments","enabled":true},{"name":"list_nodes","enabled":true}],` +
-		`"safety_floor":["delete_node","delete_pvc","scale_to_zero"]}`
+		`"safety_floor":["delete_node","delete_pvc","scale_to_zero"],"read_tools_enforced":false}`
 	if got != want {
 		t.Errorf("wire shape\n got %s\nwant %s", got, want)
+	}
+}
+
+// The read-tool switches only reach ai/ through /internal/runtime-config, which
+// needs RUNTIME_CONFIG_TOKEN. Without it they are advisory, and the settings
+// service says so rather than letting the page imply they are enforced.
+func TestPermissions_ReadToolsEnforcedOnlyWithARuntimeConfigToken(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  settingsvc.EnvPresence
+		want bool
+	}{
+		{"no runtime-config token", settingsvc.EnvPresence{}, false},
+		{"a runtime-config token", settingsvc.EnvPresence{RuntimeConfigToken: true}, true},
+		{"other env alone does not count", settingsvc.EnvPresence{LLMKey: true, SlackChannel: "#x"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, func(o *opts) { o.env = tc.env })
+			p, err := f.svc.Permissions(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.ReadToolsEnforced != tc.want {
+				t.Fatalf("ReadToolsEnforced = %v, want %v", p.ReadToolsEnforced, tc.want)
+			}
+			if !strings.Contains(mustJSON(t, p), `"read_tools_enforced":`+map[bool]string{true: "true", false: "false"}[tc.want]) {
+				t.Fatalf("wire JSON lacks read_tools_enforced=%v: %s", tc.want, mustJSON(t, p))
+			}
+			// Saving permissions does not change it.
+			if err := f.svc.SetPermissions(ctx, "u1", []string{"restart_pod"}, []string{"describe_pod"}); err != nil {
+				t.Fatal(err)
+			}
+			if p, _ = f.svc.Permissions(ctx); p.ReadToolsEnforced != tc.want {
+				t.Fatalf("after SetPermissions ReadToolsEnforced = %v, want %v", p.ReadToolsEnforced, tc.want)
+			}
+		})
 	}
 }
 
@@ -569,9 +613,14 @@ func TestPermissions_EffectiveForEveryModeAndEnabledCombination(t *testing.T) {
 				want := "disabled"
 				if on[a.Name] {
 					want = "approval"
-					// loosen_probes asks a human even in auto mode.
-					if mode == "auto" && a.Name != "loosen_probes" {
+					// loosen_probes and suspend_cronjob ask a human even in auto mode.
+					if mode == "auto" && a.Name != "loosen_probes" && a.Name != "suspend_cronjob" && a.Name != "set_image_pull_secret" {
 						want = "auto"
+					}
+					// cleanup_failed_pod never asks: in manual mode it neither runs
+					// nor waits for a human, so "approval" would be a lie.
+					if a.Name == "cleanup_failed_pod" && mode != "auto" {
+						want = "disabled"
 					}
 				}
 				if a.Enabled != on[a.Name] || a.Effective != want {
@@ -625,9 +674,9 @@ func TestSetPermissions_PersistsAuditsAndSwapsHolder(t *testing.T) {
 	if e.EventType != "settings_permissions_updated" || e.Actor != "user-7" {
 		t.Errorf("audit entry = %+v", e)
 	}
-	want := `{"actions_added":[],"actions_removed":["loosen_probes","patch_resources","rollout_restart","scale_deployment"],` +
-		`"read_tools_added":[],"read_tools_removed":["cluster_overview","describe_deployment","get_pod_events",` +
-		`"list_deployments","list_namespaces","list_nodes","list_pods"]}`
+	want := `{"actions_added":[],"actions_removed":["cleanup_failed_pod","loosen_probes","patch_resources","rollout_restart","scale_deployment","set_image_pull_secret","suspend_cronjob"],` +
+		`"read_tools_added":[],"read_tools_removed":["cluster_overview","describe_cronjob","describe_deployment","get_pod_events",` +
+		`"list_deployments","list_namespaces","list_nodes","list_pods","list_pull_secret_candidates"]}`
 	if got := mustJSON(t, e.Detail); got != want {
 		t.Errorf("audit detail\n got %s\nwant %s", got, want)
 	}
@@ -948,6 +997,54 @@ func TestSetPermissions_RollbackSurvivesACancelledRequestContext(t *testing.T) {
 	for _, a := range p.Actions {
 		if !a.Enabled {
 			t.Errorf("permissions stranded after cancellation: %+v", a)
+		}
+	}
+}
+
+// An install that saved its permissions before suspend_cronjob,
+// set_image_pull_secret, cleanup_failed_pod, describe_cronjob and list_pull_secret_candidates existed keeps exactly what it stored: the new action and the
+// new read tool stay off until an admin ticks them. A fresh install (nothing
+// stored) gets both, like every other catalog entry.
+func TestLoadPolicy_ASavedRowDoesNotSilentlyEnableNewEntries(t *testing.T) {
+	f := newFixture(t, withDefaults(gate.ModeAuto, 5))
+	saved := `{"enabled_actions":["restart_pod","scale_deployment","patch_resources","rollback_deployment","rollout_restart","loosen_probes"],` +
+		`"enabled_read_tools":["get_pod_logs","get_pod_events","describe_pod","describe_deployment","cluster_overview","list_namespaces","list_pods","list_deployments","list_nodes"]}`
+	if err := f.mem.PutSetting(ctx, "permissions", json.RawMessage(saved), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.LoadPolicy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, newer := range []string{"suspend_cronjob", "set_image_pull_secret", "cleanup_failed_pod"} {
+		if f.holder.Snapshot().ActionEnabled(newer) {
+			t.Errorf("%s must stay off for an install whose saved row predates it", newer)
+		}
+	}
+	if !f.holder.Snapshot().ActionEnabled("loosen_probes") {
+		t.Error("the stored actions must still apply")
+	}
+	p, err := f.svc.Permissions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range p.Actions {
+		if (a.Name == "suspend_cronjob" || a.Name == "set_image_pull_secret" || a.Name == "cleanup_failed_pod") && (a.Enabled || a.Effective != "disabled") {
+			t.Errorf("%s = %+v, want shown as disabled", a.Name, a)
+		}
+	}
+	for _, rt := range p.ReadTools {
+		if (rt.Name == "describe_cronjob" || rt.Name == "list_pull_secret_candidates") && rt.Enabled {
+			t.Errorf("%s must stay off for an install whose saved row predates it", rt.Name)
+		}
+	}
+
+	fresh := newFixture(t, withDefaults(gate.ModeAuto, 5))
+	if err := fresh.svc.LoadPolicy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, newer := range []string{"suspend_cronjob", "set_image_pull_secret", "cleanup_failed_pod"} {
+		if !fresh.holder.Snapshot().ActionEnabled(newer) {
+			t.Errorf("a fresh install enables every catalog action, %s included", newer)
 		}
 	}
 }

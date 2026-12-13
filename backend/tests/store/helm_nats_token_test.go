@@ -26,6 +26,13 @@ llm: {provider: anthropic, model: m, apiKey: dummy}
 // template (empty = everything).
 func renderChart(t *testing.T, show string, extra ...string) (string, error) {
 	t.Helper()
+	return renderRelease(t, "sage", show, extra...)
+}
+
+// renderRelease is renderChart for a release with another name, which changes
+// the name of the chart's Secret (<release>-sage-secrets).
+func renderRelease(t *testing.T, release, show string, extra ...string) (string, error) {
+	t.Helper()
 	helm, err := exec.LookPath("helm")
 	if err != nil {
 		t.Skip("helm is not installed")
@@ -35,7 +42,7 @@ func renderChart(t *testing.T, show string, extra ...string) (string, error) {
 		t.Fatal(err)
 	}
 	chart := filepath.Join(repoRoot(t), "helm")
-	args := []string{"template", "sage", chart, "-f", values}
+	args := []string{"template", release, chart, "-f", values}
 	args = append(args, extra...)
 	if show != "" {
 		args = append(args, "--show-only", show)
@@ -121,7 +128,9 @@ func TestHelmNATSToken_SetWiresServerAndBothClients(t *testing.T) {
 func TestHelmNATSToken_ExistingSecretIsNotRenderedAndClientsReadItOptionally(t *testing.T) {
 	// With secrets.existingSecret the token lives in the admin's Secret: the
 	// chart renders no Secret, and each client lists the key as optional.
-	set := []string{"-f", natsOverlay(t), "--set", "secrets.existingSecret=mine"}
+	// The overlay names the Secret of a release called "sage", so with an
+	// existing Secret it must be pointed at that Secret too (see the guard test).
+	set := []string{"-f", natsOverlay(t), "--set", "secrets.existingSecret=mine", "--set", natsSecretNameSetting + "=mine"}
 	for _, show := range []string{"templates/deployment-backend.yaml", "templates/deployment-ai.yaml"} {
 		out := mustRender(t, show, set...)
 		if !strings.Contains(out, "key: NATS_TOKEN") || !strings.Contains(out, "name: mine") {
@@ -145,5 +154,83 @@ func TestHelmNATSToken_TheTwoHalvesMustAgree(t *testing.T) {
 	// An external NATS (nats.enabled=false) has no bundled server to configure.
 	if out, err := renderChart(t, "", "--set", "natsToken=abc", "--set", "nats.enabled=false"); err != nil {
 		t.Errorf("natsToken with an external NATS must render: %v\n%s", err, out)
+	}
+}
+
+// natsSecretNameSetting is the one value that says which Secret the bundled NATS
+// pod reads NATS_TOKEN from. The overlay fixes it to the Secret of a release
+// called "sage"; a values file cannot compute the name, so the chart compares it.
+const natsSecretNameSetting = "nats.container.env.NATS_TOKEN.valueFrom.secretKeyRef.name"
+
+// The NATS pod reads the token from the Secret the overlay names. With another
+// release name, or with secrets.existingSecret, the Secret is called something
+// else, the pod cannot start (CreateContainerConfigError), and incidents and
+// chat go down together. The chart knows the right name, so it checks it.
+func TestHelmNATSToken_OverlaySecretNameMustMatchTheReleasesSecret(t *testing.T) {
+	overlay := []string{"-f", natsOverlay(t), "--set", "natsToken=abc"}
+
+	// The default release name "sage" matches what the overlay says.
+	mustRender(t, natsStatefulSt, overlay...)
+
+	// Another release name: the chart's Secret is not "sage-secrets" any more.
+	secret := mustRender(t, "templates/secret.yaml", "--set", "natsToken=")
+	if !strings.Contains(secret, "name: sage-secrets") {
+		t.Fatalf("test assumption: release sage owns Secret sage-secrets:\n%s", secret)
+	}
+	prodSecret, err := renderRelease(t, "prod", "templates/secret.yaml")
+	if err != nil || !strings.Contains(prodSecret, "name: prod-sage-secrets") {
+		t.Fatalf("test assumption: release prod owns Secret prod-sage-secrets: %v\n%s", err, prodSecret)
+	}
+	out, err := renderRelease(t, "prod", "", overlay...)
+	if err == nil {
+		t.Fatalf("release prod with the overlay must fail to render:\n%s", out)
+	}
+	for _, want := range []string{natsSecretNameSetting, "prod-sage-secrets", "sage-secrets"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the error must name %q so the fix is obvious:\n%s", want, out)
+		}
+	}
+
+	// Setting the value to the expected name renders, and the NATS pod reads it.
+	fixed := append(append([]string{}, overlay...), "--set", natsSecretNameSetting+"=prod-sage-secrets")
+	ss, err := renderRelease(t, "prod", natsStatefulSt, fixed...)
+	if err != nil {
+		t.Fatalf("release prod with the Secret name set must render: %v\n%s", err, ss)
+	}
+	if !strings.Contains(ss, "name: prod-sage-secrets") || !strings.Contains(ss, "key: NATS_TOKEN") {
+		t.Errorf("the NATS StatefulSet must read NATS_TOKEN from prod-sage-secrets:\n%s", ss)
+	}
+	if out, err := renderRelease(t, "prod", "", fixed...); err != nil {
+		t.Errorf("the whole chart must render with the Secret name set: %v\n%s", err, out)
+	}
+}
+
+func TestHelmNATSToken_OverlaySecretNameMustMatchTheExistingSecret(t *testing.T) {
+	// With secrets.existingSecret the token is read from the admin's Secret.
+	existing := []string{"-f", natsOverlay(t), "--set", "secrets.existingSecret=mine"}
+	out, err := renderChart(t, "", existing...)
+	if err == nil {
+		t.Fatalf("the overlay naming sage-secrets while the Secret is %q must fail:\n%s", "mine", out)
+	}
+	for _, want := range []string{natsSecretNameSetting, "mine"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the error must name %q:\n%s", want, out)
+		}
+	}
+	fixed := append(append([]string{}, existing...), "--set", natsSecretNameSetting+"=mine")
+	if out, err := renderChart(t, "", fixed...); err != nil {
+		t.Errorf("the existing Secret's name set on the overlay must render: %v\n%s", err, out)
+	}
+}
+
+// Without the overlay nothing reads the NATS_TOKEN setting, so a release name
+// other than "sage" renders as before.
+func TestHelmNATSToken_NoOverlayNeedsNoSecretNameFor(t *testing.T) {
+	if out, err := renderRelease(t, "prod", ""); err != nil {
+		t.Errorf("release prod without the overlay must render: %v\n%s", err, out)
+	}
+	// An external NATS has no bundled server to point at a Secret.
+	if out, err := renderRelease(t, "prod", "", "--set", "natsToken=abc", "--set", "nats.enabled=false"); err != nil {
+		t.Errorf("release prod with an external NATS must render: %v\n%s", err, out)
 	}
 }

@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"sre-platform/backend/internal/slackapproval"
-	"sre-platform/backend/internal/store"
 )
 
 // recordingSlack captures the Authorization header and channel of every
@@ -64,7 +63,7 @@ func TestUpdate_SwapsTokenChannelAndSecretForSubsequentCalls(t *testing.T) {
 
 	c := slackapproval.NewClient("xoxb-old", "#old", "old-secret", server.Client())
 	c.APIBaseURL = server.URL
-	memStore := store.NewMemoryStore()
+	d := &fakeDecider{}
 
 	c.Update("xoxb-new", "#new", "new-secret")
 
@@ -81,18 +80,16 @@ func TestUpdate_SwapsTokenChannelAndSecretForSubsequentCalls(t *testing.T) {
 		t.Errorf("PostNotification used stale credentials: auth=%q channel=%q", auth, channel)
 	}
 
-	incidentID, _ := memStore.CreatePendingIncident(t.Context(), "default", "Pod", "web-1", time.Now(), time.Now())
-	actionID, _ := memStore.CreateRemediationAction(t.Context(), incidentID, "restart_pod", true, "manual_mode")
-
-	handler := c.InteractionHandler(memStore)
+	const actionID = "action-1"
+	handler := c.InteractionHandler(d)
 
 	oldSigned := httptest.NewRecorder()
 	handler(oldSigned, interactionRequest(t, "old-secret", actionID))
 	if oldSigned.Code != http.StatusUnauthorized {
 		t.Errorf("signature from the replaced secret must be rejected, got %d", oldSigned.Code)
 	}
-	if memStore.Actions[actionID].Status == "approved" {
-		t.Fatal("request signed with the replaced secret must not record a decision")
+	if n := len(d.recorded()); n != 0 {
+		t.Fatalf("request signed with the replaced secret must not reach Decide, got %d calls", n)
 	}
 
 	newSigned := httptest.NewRecorder()
@@ -100,8 +97,8 @@ func TestUpdate_SwapsTokenChannelAndSecretForSubsequentCalls(t *testing.T) {
 	if newSigned.Code != http.StatusOK {
 		t.Fatalf("signature from the new secret must verify, got %d: %s", newSigned.Code, newSigned.Body.String())
 	}
-	if memStore.Actions[actionID].Status != "approved" {
-		t.Errorf("expected approved after valid new-secret request, got %q", memStore.Actions[actionID].Status)
+	if calls := d.recorded(); len(calls) != 1 || calls[0].actionID != actionID || calls[0].decision != "approved" {
+		t.Errorf("expected one approved decision after the valid new-secret request, got %+v", calls)
 	}
 }
 
@@ -114,7 +111,7 @@ func TestUpdate_EmptyArgumentsLeaveExistingValuesUnchanged(t *testing.T) {
 
 	c := slackapproval.NewClient("xoxb-old", "#old", "old-secret", server.Client())
 	c.APIBaseURL = server.URL
-	memStore := store.NewMemoryStore()
+	d := &fakeDecider{}
 
 	c.Update("", "", "")
 	if _, err := c.PostApproval(t.Context(), slackapproval.ApprovalRequest{ActionID: "a"}); err != nil {
@@ -132,10 +129,8 @@ func TestUpdate_EmptyArgumentsLeaveExistingValuesUnchanged(t *testing.T) {
 		t.Errorf("channel-only Update: want token kept and channel changed, got auth=%q channel=%q", auth, channel)
 	}
 
-	incidentID, _ := memStore.CreatePendingIncident(t.Context(), "default", "Pod", "web-1", time.Now(), time.Now())
-	actionID, _ := memStore.CreateRemediationAction(t.Context(), incidentID, "restart_pod", true, "manual_mode")
 	w := httptest.NewRecorder()
-	c.InteractionHandler(memStore)(w, interactionRequest(t, "old-secret", actionID))
+	c.InteractionHandler(d)(w, interactionRequest(t, "old-secret", "action-1"))
 	if w.Code != http.StatusOK {
 		t.Errorf("signing secret must survive an Update that left it empty, got %d", w.Code)
 	}
@@ -150,8 +145,7 @@ func TestUpdate_ConcurrentWithPostAndInteractionHandler(t *testing.T) {
 
 	c := slackapproval.NewClient("xoxb-0", "#c0", "secret-0", server.Client())
 	c.APIBaseURL = server.URL
-	memStore := store.NewMemoryStore()
-	handler := c.InteractionHandler(memStore)
+	handler := c.InteractionHandler(&fakeDecider{})
 
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {

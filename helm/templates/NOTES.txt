@@ -41,6 +41,16 @@ The ai component runs the LLM-powered diagnosis service, calling your
 configured LLM provider (llm.provider) to generate insights based on backend
 events.
 
+ai/ now tries a failing incident message at most 5 times (max_deliver on the
+ai-diagnosis-worker consumer). It sets that only when it creates the consumer,
+so an existing install keeps its old consumer settings. To apply the limit, remove
+the consumer once and restart ai/ so it creates it again:
+    nats consumer rm SAGE_INCIDENTS ai-diagnosis-worker
+    kubectl rollout restart deploy/{{ include "sage.ai.fullname" . }} -n {{ .Release.Namespace }}
+The new consumer starts from the oldest incident message still stored in the
+stream, so ai/ diagnoses those again (the backend ignores the duplicates, but
+the model calls cost tokens). On a long-running install you may prefer to skip it.
+
 Product web app (sign-in, clusters, incidents, settings):
   First admin: the backend prints a one-time setup token the first time it
   starts with no users{{ if .Values.auth.setupToken }} (you set auth.setupToken, so use that value instead){{ end }}. Read it with:
@@ -84,16 +94,18 @@ WARNING: auth.allowedOrigins is empty, so the backend rejects every browser
   NATS_TOKEN and OAUTH_{GITHUB,GOOGLE}_CLIENT_SECRET in that Secret instead, and
   restart the backend and ai pods after changing it.
 {{- end }}
-{{- if and .Values.nats.enabled (not .Values.natsToken) (not .Values.secrets.existingSecret) }}
+{{- $natsAuth := false }}
+{{- if .Values.nats.config.merge }}{{- if .Values.nats.config.merge.authorization }}{{- $natsAuth = true }}{{- end }}{{- end }}
+{{- if and .Values.nats.enabled (not $natsAuth) }}
 
-WARNING: natsToken is empty, so NATS has no authentication: any pod that can
-    reach {{ .Values.nats.fullnameOverride }}:4222 can publish to the incident and chat subjects
-    (the chat answers with cluster metadata and spends LLM tokens). Set natsToken
-    and pass -f helm/values-nats-auth.yaml so NATS requires it.
-{{- else if and .Values.nats.enabled (or .Values.natsToken .Values.secrets.existingSecret) }}
+WARNING: NATS has no authentication: any pod that can reach {{ .Values.nats.fullnameOverride }}:4222 can
+    publish to the incident and chat subjects (the chat answers with cluster
+    metadata and spends LLM tokens). Set natsToken (or NATS_TOKEN in
+    secrets.existingSecret) and pass -f helm/values-nats-auth.yaml so NATS requires it.
+{{- else if and .Values.nats.enabled $natsAuth }}
 
-  NATS requires the shared token from natsToken (NATS_TOKEN). After changing it,
-  restart NATS as well as the backend and ai pods:
+  NATS requires the shared token (natsToken, or NATS_TOKEN in the existing Secret).
+  After changing it, restart NATS as well as the backend and ai pods:
     kubectl rollout restart statefulset/{{ .Values.nats.fullnameOverride }} -n {{ .Release.Namespace }}
 {{- end }}
 
@@ -106,3 +118,10 @@ rightmost X-Forwarded-For entry when the peer is a trusted proxy
 (trustedProxyCidrs; default loopback and private ranges). Make sure your
 ingress appends the real peer to X-Forwarded-For, or every agent shares one
 address and one 120 requests/minute budget.
+
+After an upgrade that adds remediation actions or read tools (suspend_cronjob,
+set_image_pull_secret, cleanup_failed_pod, describe_cronjob,
+list_pull_secret_candidates): an install that already saved a permissions row
+keeps every new one OFF until an admin ticks it under Settings, Permissions.
+If your prompts are hosted in Langfuse, run "cd ai && uv run python -m
+ai.seed_prompt" again so the new Job prompt (sage-investigation-job) exists.

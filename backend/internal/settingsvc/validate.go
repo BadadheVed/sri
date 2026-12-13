@@ -56,7 +56,7 @@ const (
 // the tools named in the stored list, so a tool missing from it is silently
 // unavailable to the chat and the investigation.
 var readTools = []string{
-	"get_pod_logs", "get_pod_events", "describe_pod", "describe_deployment",
+	"get_pod_logs", "get_pod_events", "describe_pod", "describe_deployment", "describe_cronjob", "list_pull_secret_candidates",
 	"cluster_overview", "list_namespaces", "list_pods", "list_deployments", "list_nodes",
 }
 

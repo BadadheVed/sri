@@ -1,0 +1,31 @@
+# Makes the bundled NATS require the shared token (natsToken). Use it together
+# with natsToken, which a chart value alone cannot do for another chart:
+#
+#   helm upgrade --install sage helm -n sage -f helm/values.yaml \
+#     -f helm/values-nats-auth.yaml --set natsToken="$(openssl rand -hex 24)"
+#
+# The chart refuses to render if exactly one of the two is set. Values verified
+# against `helm show values nats/nats --version 2.14.4`: config.merge is merged
+# into nats.conf, and a string wrapped in << >> is written unquoted, so the
+# server reads the token from its environment ($NATS_TOKEN) instead of from the
+# ConfigMap. The backend and ai/ read NATS_TOKEN from the same Secret.
+#
+# secretKeyRef.name below is the chart's Secret for a release called "sage"
+# (sage-secrets). A values file cannot compute the name, so with another release
+# name (the Secret is then <release>-sage-secrets), or with secrets.existingSecret,
+# set it to the Secret that holds NATS_TOKEN:
+#   --set nats.container.env.NATS_TOKEN.valueFrom.secretKeyRef.name=<that Secret>
+# The chart refuses to render when it differs from the Secret this release has,
+# and the error names the value to set and the name it expects.
+nats:
+  config:
+    merge:
+      authorization:
+        token: "<< $NATS_TOKEN >>"
+  container:
+    env:
+      NATS_TOKEN:
+        valueFrom:
+          secretKeyRef:
+            name: sage-secrets
+            key: NATS_TOKEN

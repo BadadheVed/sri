@@ -1,5 +1,11 @@
 package gate
 
+import (
+	"sort"
+
+	"sre-platform/backend/internal/analyze"
+)
+
 type Mode string
 
 const (
@@ -27,6 +33,20 @@ func IsInSafetyFloor(action string) bool {
 	return safetyFloor[action]
 }
 
+// SafetyFloorActions returns the floor's action names, sorted, in a freshly
+// allocated slice: the settings UI lists them read-only, and a caller that
+// mutates the result must not be able to touch the floor.
+func SafetyFloorActions() []string {
+	out := make([]string, 0, len(safetyFloor))
+	for name, inFloor := range safetyFloor {
+		if inFloor {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 type Decision struct {
 	RequiresApproval bool
 	Reason           string
@@ -44,6 +64,11 @@ type Decision struct {
 func Evaluate(action string, mode Mode) Decision {
 	if IsInSafetyFloor(action) {
 		return Decision{RequiresApproval: true, Reason: "hard_safety_floor"}
+	}
+	// An approval-only action asks in every mode, but is not on the floor: once
+	// a human approves it, it runs.
+	if analyze.IsApprovalOnly(action) {
+		return Decision{RequiresApproval: true, Reason: "approval_only"}
 	}
 	if mode == ModeAuto {
 		return Decision{RequiresApproval: false, Reason: "auto_approved"}

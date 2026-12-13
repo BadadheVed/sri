@@ -10,21 +10,30 @@
     "test": "jest"
   },
   "dependencies": {
+    "@xyflow/react": "^12.12.0",
+    "lucide-react": "^1.72.0",
     "next": "16.2.12",
     "react": "19.2.4",
-    "react-dom": "19.2.4"
+    "react-dom": "19.2.4",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.5",
     "@testing-library/jest-dom": "^7.0.0",
     "@testing-library/react": "^16.3.2",
+    "@testing-library/user-event": "^14.6.9",
     "@types/jest": "^30.0.0",
+    "@types/jest-axe": "^3.5.9",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
     "eslint-config-next": "16.2.12",
     "jest": "^30.4.2",
+    "jest-axe": "^11.0.0",
     "jest-environment-jsdom": "^30.4.1",
+    "tailwindcss": "^4.3.5",
     "ts-jest": "^29.4.12",
     "typescript": "^5"
   }

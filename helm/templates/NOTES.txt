@@ -2,7 +2,7 @@ SAGE has been deployed to namespace {{ .Release.Namespace }}.
 
 {{- if eq .Values.postgresql.auth.password "changeme" }}
 
-⚠️  postgresql.auth.password is still the default placeholder "changeme".
+WARNING: postgresql.auth.password is still the default placeholder "changeme".
     Override it (--set postgresql.auth.password=... or via -f) before
     using this anywhere beyond local/kind testing.
 {{- end }}
@@ -32,4 +32,96 @@ and safe to scale if you ever need to.
 
 mcp-execute-server is intentionally unreachable from outside the cluster —
 its Service is always ClusterIP with no values.yaml override, since it's the
-only component with permission to delete pods.
+only component with permission to evict pods or change Deployments.
+
+The mcp-readonly-server provides a read-only view of Kubernetes cluster
+state for diagnostic and observability purposes; it is also ClusterIP-only.
+
+The ai component runs the LLM-powered diagnosis service, calling your
+configured LLM provider (llm.provider) to generate insights based on backend
+events.
+
+ai/ now tries a failing incident message at most 5 times (max_deliver on the
+ai-diagnosis-worker consumer). It sets that only when it creates the consumer,
+so an existing install keeps its old consumer settings. To apply the limit, remove
+the consumer once and restart ai/ so it creates it again:
+    nats consumer rm SAGE_INCIDENTS ai-diagnosis-worker
+    kubectl rollout restart deploy/{{ include "sage.ai.fullname" . }} -n {{ .Release.Namespace }}
+The new consumer starts from the oldest incident message still stored in the
+stream, so ai/ diagnoses those again (the backend ignores the duplicates, but
+the model calls cost tokens). On a long-running install you may prefer to skip it.
+
+Product web app (sign-in, clusters, incidents, settings):
+  First admin: the backend prints a one-time setup token the first time it
+  starts with no users{{ if .Values.auth.setupToken }} (you set auth.setupToken, so use that value instead){{ end }}. Read it with:
+    kubectl logs deploy/{{ include "sage.backend.fullname" . }} -n {{ .Release.Namespace }} | grep "setup token"
+  Open the web app's sign-up page and paste it to create the first admin.
+  The setup token is logged once at WARN when no admin exists, and is useless after the first admin is created.
+  If logs are shipped to a shared aggregator, set auth.setupToken explicitly and rotate it after sign-up.
+{{- if not .Values.auth.allowedOrigins }}
+
+WARNING: auth.allowedOrigins is empty, so the backend rejects every browser
+    request. Set it to the web app's public origin, e.g.
+    --set 'auth.allowedOrigins={https://sage.example.com}'. The same list
+    gates the live topology WebSocket: behind the web app's proxy the
+    browser's Origin is the web app's origin, so it must be listed.
+{{- else }}
+
+  auth.allowedOrigins: {{ join ", " .Values.auth.allowedOrigins }} (also the origins allowed on /ws/topology).
+{{- end }}
+{{- if not .Values.settingsEncryptionKey }}
+
+  settingsEncryptionKey is not set: credentials cannot be saved from the
+  Settings page. Generate one with: openssl rand -base64 32
+{{- end }}
+{{- if .Values.oauth.redirectBase }}
+
+  OAuth callback URL for each provider (register it with GitHub/Google):
+    {{ .Values.oauth.redirectBase }}/api/auth/oauth/<github|google>/callback
+  oauth.redirectBase must be the browser-visible web origin. The web app's
+  /api proxy has to pass the backend's 302 Location and Set-Cookie headers
+  through unchanged.
+{{- end }}
+{{- if .Values.runtimeConfigToken }}
+
+  runtimeConfigToken is set: ai/ reads the stored LLM settings from the backend.
+{{- end }}
+{{- if .Values.secrets.existingSecret }}
+
+  secrets.existingSecret is set: settingsEncryptionKey, auth.setupToken,
+  runtimeConfigToken, natsToken and oauth.*.clientSecret are NOT read from
+  values. Put SETTINGS_ENCRYPTION_KEY, SETUP_TOKEN, RUNTIME_CONFIG_TOKEN,
+  NATS_TOKEN and OAUTH_{GITHUB,GOOGLE}_CLIENT_SECRET in that Secret instead, and
+  restart the backend and ai pods after changing it.
+{{- end }}
+{{- $natsAuth := false }}
+{{- if .Values.nats.config.merge }}{{- if .Values.nats.config.merge.authorization }}{{- $natsAuth = true }}{{- end }}{{- end }}
+{{- if and .Values.nats.enabled (not $natsAuth) }}
+
+WARNING: NATS has no authentication: any pod that can reach {{ .Values.nats.fullnameOverride }}:4222 can
+    publish to the incident and chat subjects (the chat answers with cluster
+    metadata and spends LLM tokens). Set natsToken (or NATS_TOKEN in
+    secrets.existingSecret) and pass -f helm/values-nats-auth.yaml so NATS requires it.
+{{- else if and .Values.nats.enabled $natsAuth }}
+
+  NATS requires the shared token (natsToken, or NATS_TOKEN in the existing Secret).
+  After changing it, restart NATS as well as the backend and ai pods:
+    kubectl rollout restart statefulset/{{ .Values.nats.fullnameOverride }} -n {{ .Release.Namespace }}
+{{- end }}
+
+External agent clusters send heartbeats to POST /api/agent/v1/heartbeat on the
+backend. This chart's Ingress does not expose that path; adding a route for it
+is up to you.
+
+Agent heartbeats are rate-limited per client address, taken from the
+rightmost X-Forwarded-For entry when the peer is a trusted proxy
+(trustedProxyCidrs; default loopback and private ranges). Make sure your
+ingress appends the real peer to X-Forwarded-For, or every agent shares one
+address and one 120 requests/minute budget.
+
+After an upgrade that adds remediation actions or read tools (suspend_cronjob,
+set_image_pull_secret, cleanup_failed_pod, describe_cronjob,
+list_pull_secret_candidates): an install that already saved a permissions row
+keeps every new one OFF until an admin ticks it under Settings, Permissions.
+If your prompts are hosted in Langfuse, run "cd ai && uv run python -m
+ai.seed_prompt" again so the new Job prompt (sage-investigation-job) exists.

@@ -132,3 +132,114 @@ it. ClusterIP-only, never exposed externally (see templates/service-mcp-execute.
 {{- define "sage.mcpExecuteUrl" -}}
 http://{{ include "sage.mcpExecute.fullname" . }}:{{ .Values.mcpExecute.port }}
 {{- end -}}
+
+{{/*
+Per-component names for mcp-readonly-server and ai/, following the exact
+same pattern as sage.mcpExecute.fullname / sage.mcpExecute.selectorLabels.
+*/}}
+{{- define "sage.mcpReadonly.fullname" -}}
+{{- printf "%s-mcp-readonly-server" (include "sage.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "sage.mcpReadonly.selectorLabels" -}}
+{{ include "sage.selectorLabels" . }}
+app.kubernetes.io/component: mcp-readonly-server
+{{- end -}}
+
+{{- define "sage.rbac.mcpReadonly.name" -}}
+{{- printf "%s-%s-mcp-readonly-server" (include "sage.fullname" .) .Release.Namespace | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "sage.mcpReadonlyUrl" -}}
+http://{{ include "sage.mcpReadonly.fullname" . }}:{{ .Values.mcpReadonly.port }}
+{{- end -}}
+
+{{- define "sage.ai.fullname" -}}
+{{- printf "%s-ai" (include "sage.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "sage.ai.selectorLabels" -}}
+{{ include "sage.selectorLabels" . }}
+app.kubernetes.io/component: ai
+{{- end -}}
+
+{{/*
+In-cluster URL backend/ listens on — ai/ uses this to POST diagnoses back.
+*/}}
+{{- define "sage.backendCallbackUrl" -}}
+http://{{ include "sage.backend.fullname" . }}:{{ .Values.backend.port }}
+{{- end -}}
+
+{{/*
+In-cluster NATS URL. fullnameOverride pins this to a fixed name (same
+approach as sage.postgresqlHost) so it doesn't depend on the nats
+subchart's own fullname logic.
+*/}}
+{{- define "sage.natsUrl" -}}
+nats://{{ .Values.nats.fullnameOverride }}:4222
+{{- end -}}
+
+{{/*
+One container env entry sourced from a single key of the chart's Secret (or the
+bring-your-own secrets.existingSecret), under the same name as the key. Call as
+  include "sage.secretEnv" (dict "ctx" . "key" "DATABASE_URL")
+and add "optional" true for keys that may be absent. Deployments list the keys
+they read with this instead of envFrom of the whole Secret, which would hand
+every pod every credential.
+*/}}
+{{- define "sage.secretEnv" -}}
+- name: {{ .key }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "sage.secretName" .ctx }}
+      key: {{ .key }}
+      {{- if .optional }}
+      optional: true
+      {{- end }}
+{{- end -}}
+
+{{/*
+Inert stand-ins for the variables settings.Load() insists on although a given
+binary never uses them (see the mcp Deployments). A literal, never the real
+credential. Call as include "sage.unusedEnv" (list "DATABASE_URL" ...).
+*/}}
+{{- define "sage.unusedEnv" -}}
+{{- range . }}
+- name: {{ . }}
+  value: "unused-by-this-component"
+{{- end }}
+{{- end -}}
+
+{{/*
+Fails the render when natsToken and the bundled NATS disagree: a chart value
+cannot switch another chart's values, so the server half lives in
+values-nats-auth.yaml. A token the server does not require is sent for nothing;
+a server that requires one nobody was given refuses every client. An external
+NATS (nats.enabled=false) is outside this chart, and with secrets.existingSecret
+the token is in the admin's Secret, so the token itself is not checked there.
+
+When the overlay is in use the NATS pod must also read the token from the Secret
+this release actually has (sage.secretName: <release>-sage-secrets, or
+secrets.existingSecret). The overlay can only hard-code the name for a release
+called "sage", and a pod that references a missing Secret never starts, which
+takes incidents and chat down together, so the names are compared here.
+*/}}
+{{- define "sage.natsAuthCheck" -}}
+{{- if .Values.nats.enabled -}}
+{{- $required := false -}}
+{{- if .Values.nats.config.merge -}}{{- if .Values.nats.config.merge.authorization -}}{{- $required = true -}}{{- end -}}{{- end -}}
+{{- if and .Values.natsToken (not $required) -}}
+{{- fail "natsToken is set but the bundled NATS does not require it: add -f helm/values-nats-auth.yaml (or set nats.enabled=false for an external NATS)" -}}
+{{- end -}}
+{{- if and $required (not .Values.natsToken) (not .Values.secrets.existingSecret) -}}
+{{- fail "the bundled NATS requires a token (helm/values-nats-auth.yaml) but natsToken is empty: set natsToken, or secrets.existingSecret with NATS_TOKEN in it" -}}
+{{- end -}}
+{{- if $required -}}
+{{- $want := include "sage.secretName" . -}}
+{{- $have := dig "container" "env" "NATS_TOKEN" "valueFrom" "secretKeyRef" "name" "" .Values.nats -}}
+{{- if ne $have $want -}}
+{{- fail (printf "the NATS pod reads NATS_TOKEN from Secret %q (helm/values-nats-auth.yaml), but this release's Secret is %q: add --set nats.container.env.NATS_TOKEN.valueFrom.secretKeyRef.name=%s" $have $want $want) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

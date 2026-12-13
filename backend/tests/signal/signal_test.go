@@ -28,3 +28,14 @@ func TestSignal_Fields(t *testing.T) {
 		t.Errorf("expected label app=web, got %v", s.Labels)
 	}
 }
+
+func TestPodSelectorLabels_DropsDerivedKeysWithoutMutatingInput(t *testing.T) {
+	in := map[string]string{"app": "web", signal.LabelPullCause: "auth", signal.LabelJobName: "j", signal.LabelCronJobName: "c"}
+	out := signal.PodSelectorLabels(in)
+	if len(out) != 1 || out["app"] != "web" {
+		t.Errorf("expected only app=web, got %v", out)
+	}
+	if len(in) != 4 {
+		t.Errorf("input mutated: %v", in)
+	}
+}

@@ -5,6 +5,23 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "sage.labels" . | nindent 4 }}
+  annotations:
+    # A hook too, with the Job's events and an earlier weight. Helm runs
+    # pre-upgrade hooks BEFORE it applies the upgraded regular resources, so as
+    # an ordinary resource this ConfigMap would still be the previous release's
+    # when the Job mounts it, and the first upgrade to a release with a new
+    # migration would succeed without applying it. Weight -5 runs before the
+    # Job's 0. No hook-succeeded in the delete policy: the Job pod mounts this
+    # ConfigMap until it exits, so it must outlive the hook run;
+    # before-hook-creation replaces it on the next install or upgrade.
+    helm.sh/hook: post-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation
+# Every file in files/migrations is rendered, so adding a migration needs no
+# template edit. Keys keep the numeric prefix; the migration Job applies them
+# in sorted order.
 data:
-  0001_init.sql: |-
-{{ .Files.Get "files/migrations/0001_init.sql" | indent 4 }}
+{{- range $path, $_ := .Files.Glob "files/migrations/*.sql" }}
+  {{ base $path }}: |-
+{{ $.Files.Get $path | indent 4 }}
+{{- end }}

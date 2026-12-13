@@ -26,7 +26,9 @@ spec:
       serviceAccountName: {{ include "sage.mcpExecute.fullname" . }}
       # No kubeconfig mounted anywhere — client-go picks up this
       # ServiceAccount's auto-mounted token via in-cluster config. This SA's
-      # ClusterRole grants exactly one verb: delete pods. Nothing else.
+      # ClusterRole is the narrow write set in rbac-mcp-execute.yaml: evict
+      # pods, patch/update deployments, update deployments/scale. No pod
+      # delete, nothing else.
       securityContext:
         runAsNonRoot: true
         # gcr.io/distroless/*:nonroot's USER is the name "nonroot", not a
@@ -42,16 +44,17 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.mcpExecute.port }}
-          # settings.Load() requires the full env-var set (DATABASE_URL,
-          # Slack tokens included) even though this binary never uses
-          # Postgres or Slack directly — an existing app-level quirk, not
-          # something the chart can route around. Both Deployments must
-          # therefore mount the same ConfigMap+Secret.
+          # The only secret this binary uses is the bearer token it checks
+          # (cmd/mcp-execute-server). settings.Load() also refuses to start
+          # unless the variables below are non-empty although this binary never
+          # uses Postgres, Slack or the other tokens — an app-level quirk — so
+          # they get an inert literal here rather than the real credentials.
+          env:
+            {{- include "sage.secretEnv" (dict "ctx" . "key" "MCP_EXECUTE_TOKEN") | nindent 12 }}
+            {{- include "sage.unusedEnv" (list "DATABASE_URL" "SLACK_BOT_TOKEN" "SLACK_SIGNING_SECRET" "MCP_READONLY_TOKEN" "DIAGNOSIS_CALLBACK_TOKEN") | trim | nindent 12 }}
           envFrom:
             - configMapRef:
                 name: {{ include "sage.fullname" . }}-config
-            - secretRef:
-                name: {{ include "sage.secretName" . }}
           livenessProbe:
             httpGet:
               path: /healthz

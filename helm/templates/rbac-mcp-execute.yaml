@@ -6,12 +6,20 @@ metadata:
   labels:
     {{- include "sage.mcpExecute.selectorLabels" . | nindent 4 }}
 ---
-# The ONLY identity in this chart with write access to the cluster, and the
-# only permission it has at all is deleting pods — nothing else. This is the
-# infrastructure-level enforcement of the same boundary the application code
-# already holds: backend/ can only ever request a restart via the
-# bearer-token-gated MCP server; even if that application-level gate had a
-# bug, this ClusterRole is the hard stop.
+# The ONLY identity in this chart with write access to the cluster. This is the
+# infrastructure-level enforcement of the application-level bearer-token MCP
+# boundary. mcp-execute-server can read pods, replicasets, and deployments
+# cluster-wide, evict pods (create on pods/eviction: restart_pod goes through
+# the Eviction API so PodDisruptionBudgets are honoured; it has no delete verb
+# on pods at all), and can patch/update deployments. Note: 'update' on
+# deployments (not just 'patch') is required by rollback_deployment, which
+# replaces the entire spec.template rather than using merge-patch semantics;
+# rollout_restart only needs 'patch'. suspend_cronjob patches CronJobs and only
+# reads Jobs. set_image_pull_secret patches a Deployment's imagePullSecrets
+# after re-listing the pull secret NAMES Pods and ServiceAccounts in the
+# namespace already use; it never reads a Secret (no rule here names secrets).
+# Even if the
+# application-level gate had a bug, this ClusterRole is the hard stop.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -21,7 +29,35 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["delete"]
+    verbs: ["get", "list"]
+  # set_image_pull_secret's candidate check: imagePullSecrets names on
+  # ServiceAccounts (and on pods, above). Never secrets.
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get", "list"]
+  # restart_pod and cleanup_failed_pod (a Failed, controller-owned pod, with a
+  # UID precondition on the Eviction) both use the Eviction API; no delete verb.
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    verbs: ["get", "update"]
+  # suspend_cronjob: read the failed Job's owner and the CronJob's own Jobs
+  # (the 3-failed-runs guard), then merge-patch spec.suspend on the CronJob.
+  # No Job is ever changed, and nothing here can delete or create.
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]
+    verbs: ["get", "patch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

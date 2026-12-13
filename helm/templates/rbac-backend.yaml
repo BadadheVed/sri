@@ -7,9 +7,14 @@ metadata:
     {{- include "sage.backend.selectorLabels" . | nindent 4 }}
 ---
 # Read-only, cluster-wide: backend/ watches Events and reads Pods across the
-# whole cluster to detect and correlate incidents. It never mutates
-# anything — that capability lives only in the mcp-execute-server ClusterRole
-# below, deliberately as a separate, more narrowly scoped identity.
+# whole cluster to detect and correlate incidents, and reads Deployments to
+# verify a rollout succeeded after a remediation (scale_deployment,
+# patch_resources, rollback_deployment, rollout_restart). It also watches Services and
+# Namespaces cluster-wide to build the live topology graph streamed on
+# /ws/topology (informer caches: get/list/watch), plus Pods (watch) to
+# resolve Beyla's workload names to Services. It never mutates anything —
+# that capability lives only in the mcp-execute-server ClusterRole below,
+# deliberately as a separate, more narrowly scoped identity.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -22,6 +27,38 @@ rules:
     verbs: ["list", "watch"]
   - apiGroups: [""]
     resources: ["pods"]
+    # watch: the topology Pod informer maps Services to the workload names
+    # Beyla reports and pod IPs (edge server addresses) to Services.
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    # get only: a Job's BackoffLimitExceeded event is resolved to its owning
+    # CronJob for the incident group key (k8sresolve.OwningCronJob).
+    verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]
+    # get only: after suspend_cronjob, reconcile reads spec.suspend back
+    # (verify.CheckCronJobSuspended) with this identity, not the executor's.
+    verbs: ["get"]
+  # set_image_pull_secret's Slack dropdown: resolve the pod's Deployment
+  # (pod -> ReplicaSet -> Deployment) and list the imagePullSecrets NAMES Pods
+  # (listed above) and ServiceAccounts in the namespace use. Never secrets.
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["services", "namespaces"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    # The Clusters page shows a node count for the in-cluster cluster; a
+    # one-shot list every refresh interval, no watch.
     verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

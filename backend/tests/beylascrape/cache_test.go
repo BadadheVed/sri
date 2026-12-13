@@ -45,7 +45,7 @@ func TestCache_PollAndEdgeScrapeShareOneFetchPerPodPerTick(t *testing.T) {
 	src, hits := cachedSource(t, 2, time.Minute)
 	ctx := context.Background()
 	series, err := src.Poll(ctx)
-	if err != nil || len(series) != 1 {
+	if err != nil || len(series) != 2 {
 		t.Fatalf("Poll = %v, %v", series, err)
 	}
 	edges, _, err := src.ScrapeEdgeCounters(ctx)

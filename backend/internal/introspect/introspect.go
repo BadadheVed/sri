@@ -45,8 +45,8 @@ const (
 // most 256 KiB is read; if that cut the read, the result starts with a line
 // saying the newest lines may be missing. previous reads the last terminated instance of the
 // container instead of the running one, which is where a crash loop's
-// evidence is.
-func GetPodLogs(ctx context.Context, clientset kubernetes.Interface, namespace, name string, tailLines int64, previous bool) (string, error) {
+// evidence is. An empty container leaves selection to the API server.
+func GetPodLogs(ctx context.Context, clientset kubernetes.Interface, namespace, name, container string, tailLines int64, previous bool) (string, error) {
 	switch {
 	case tailLines <= 0:
 		tailLines = defaultLogLines
@@ -55,7 +55,7 @@ func GetPodLogs(ctx context.Context, clientset kubernetes.Interface, namespace, 
 	}
 	limitBytes := int64(maxLogBytes)
 	req := clientset.CoreV1().Pods(namespace).GetLogs(name, &corev1.PodLogOptions{
-		TailLines: &tailLines, LimitBytes: &limitBytes, Previous: previous,
+		Container: container, TailLines: &tailLines, LimitBytes: &limitBytes, Previous: previous,
 	})
 	stream, err := req.Stream(ctx)
 	if err != nil {

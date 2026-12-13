@@ -78,7 +78,7 @@ func TestSource_Poll_SinglePod(t *testing.T) {
 		t.Fatalf("Poll: %v", err)
 	}
 	key := metricsagg.SeriesKey{Namespace: "prod", Service: "checkout", Route: "/pay", Method: "POST"}
-	sample, ok := samples[key]
+	sample, ok := samples["monitoring/beyla-1"][key]
 	if !ok {
 		t.Fatalf("expected series %+v in %v", key, samples)
 	}
@@ -86,17 +86,7 @@ func TestSource_Poll_SinglePod(t *testing.T) {
 	assertBucketsEqual(t, sample.Buckets, want)
 }
 
-func TestSource_Poll_SumsAcrossMultiplePods(t *testing.T) {
-	// This sandbox only reliably supports binding/dialing 127.0.0.1 — a
-	// second real loopback address (127.0.0.2, etc.) doesn't fail fast, it
-	// hangs dialing rather than refusing, so two genuinely distinct pod
-	// endpoints aren't practical here. Instead, two fake pod entries both
-	// resolve to the SAME real test server; Poll() still discovers two
-	// pods and genuinely calls scrapeOne + the merge path twice — that's
-	// the actual behavior under test (across-pod bucket summation in
-	// Poll(), distinct from the within-pod merge TestParseMetrics_
-	// MergesAcrossStatusCodes already covers), independent of whether the
-	// two pods happen to share a backend in this test.
+func TestSource_Poll_KeepsPodSamplesSeparate(t *testing.T) {
 	server := beylaStub(t, 3)
 	ip, port := serverPodIPAndPort(t, server)
 
@@ -116,15 +106,14 @@ func TestSource_Poll_SumsAcrossMultiplePods(t *testing.T) {
 		t.Fatalf("Poll: %v", err)
 	}
 	key := metricsagg.SeriesKey{Namespace: "prod", Service: "checkout", Route: "/pay", Method: "POST"}
-	sample, ok := samples[key]
-	if !ok {
-		t.Fatalf("expected series %+v in %v", key, samples)
+	for _, pod := range []string{"monitoring/beyla-1", "monitoring/beyla-2"} {
+		sample, ok := samples[pod][key]
+		if !ok {
+			t.Fatalf("expected series %+v for %s in %v", key, pod, samples)
+		}
+		want := []histogramquantile.Bucket{{UpperBound: 0.1, CumulativeCount: 3}, {UpperBound: math.Inf(1), CumulativeCount: 3}}
+		assertBucketsEqual(t, sample.Buckets, want)
 	}
-	// Both discovered pods return count=3; Poll() must scrape each pod
-	// entry and sum their contributions, giving 6 — not 3 (only counting
-	// once) and not a duplicate-key overwrite.
-	want := []histogramquantile.Bucket{{UpperBound: 0.1, CumulativeCount: 6}, {UpperBound: math.Inf(1), CumulativeCount: 6}}
-	assertBucketsEqual(t, sample.Buckets, want)
 }
 
 func TestSource_Poll_UnreachablePodSkippedNotFatal(t *testing.T) {
@@ -150,8 +139,11 @@ func TestSource_Poll_UnreachablePodSkippedNotFatal(t *testing.T) {
 		t.Fatalf("Poll: %v, want the unreachable pod to be skipped rather than failing the whole poll", err)
 	}
 	key := metricsagg.SeriesKey{Namespace: "prod", Service: "checkout", Route: "/pay", Method: "POST"}
-	if _, ok := samples[key]; !ok {
+	if _, ok := samples["monitoring/beyla-1"][key]; !ok {
 		t.Errorf("expected the reachable pod's series to still be reported, got %v", samples)
+	}
+	if failed, found := samples["monitoring/beyla-2"]; !found || failed != nil {
+		t.Errorf("unreachable pod should retain its identity with no samples, got %v", samples)
 	}
 }
 

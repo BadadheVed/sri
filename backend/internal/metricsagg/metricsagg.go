@@ -15,11 +15,15 @@ type SeriesKey struct {
 	Method    string
 }
 
-// Source produces one poll's worth of cumulative histogram samples, keyed
-// by series. A future Beyla-scraping implementation satisfies this; this
-// package has zero knowledge of Beyla, Prometheus text format, or HTTP.
+// PodSamples holds the cumulative series for each discovered pod. A nil
+// series map means the scrape failed, while an empty map means the pod no
+// longer exposes any series. An absent pod has been removed from discovery.
+type PodSamples map[string]map[SeriesKey]histogramquantile.Sample
+
+// Source produces one poll's worth of per-pod cumulative histogram samples.
+// The caller owns the returned maps and treats the bucket slices as read-only.
 type Source interface {
-	Poll(ctx context.Context) (map[SeriesKey]histogramquantile.Sample, error)
+	Poll(ctx context.Context) (PodSamples, error)
 }
 
 // Sink receives one series' newly aggregated Result. httpserver.MetricsHub

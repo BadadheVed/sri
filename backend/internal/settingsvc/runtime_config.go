@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+
+	"sre-platform/backend/internal/store"
 )
 
 // RuntimeConfig is what ai/ is told to run with. It carries stored values
@@ -72,36 +74,32 @@ func (s *Service) RuntimeConfig(ctx context.Context) (RuntimeConfig, error) {
 	if s.box == nil {
 		return rc, nil
 	}
-	pub, err := s.loadPublic(ctx)
+	if _, ok := s.st.(store.CredentialSnapshots); !ok {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+	}
+	pub, credentials, err := s.readCredentialSnapshot(ctx, CredLLMKey, CredLangfuseSecretKey)
 	if err != nil {
 		return RuntimeConfig{}, err
 	}
 	rc.LLM.Provider, rc.LLM.Model = pub.LLMProvider, pub.LLMModel
 	rc.Langfuse.Host, rc.Langfuse.PublicKey = pub.LangfuseHost, pub.LangfusePublicKey
 
-	if rc.LLM.APIKey, err = s.openForRuntime(ctx, CredLLMKey); err != nil {
-		return RuntimeConfig{}, err
-	}
-	if rc.Langfuse.SecretKey, err = s.openForRuntime(ctx, CredLangfuseSecretKey); err != nil {
-		return RuntimeConfig{}, err
-	}
+	rc.LLM.APIKey = s.openForRuntime(CredLLMKey, credentials)
+	rc.Langfuse.SecretKey = s.openForRuntime(CredLangfuseSecretKey, credentials)
 	return rc, nil
 }
 
-// openForRuntime returns a stored secret, or "" when none is stored or it is
-// unreadable. Only a store failure is an error.
-func (s *Service) openForRuntime(ctx context.Context, name string) (string, error) {
-	c, found, err := s.st.GetCredential(ctx, name)
-	if err != nil {
-		return "", fmt.Errorf("settingsvc: read %s: %w", name, err)
-	}
+// openForRuntime returns a stored secret, or "" when none is stored or it is unreadable.
+func (s *Service) openForRuntime(name string, credentials map[string]store.Credential) string {
+	c, found := credentials[name]
 	if !found {
-		return "", nil
+		return ""
 	}
 	plain, err := s.box.Open(name, c.Ciphertext, c.Nonce, c.KeyVersion)
 	if err != nil {
 		slog.Error("stored credential is unreadable; sending it empty in the runtime config", "credential", name, "error", err)
-		return "", nil
+		return ""
 	}
-	return string(plain), nil
+	return string(plain)
 }

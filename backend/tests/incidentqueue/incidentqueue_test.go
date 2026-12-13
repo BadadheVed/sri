@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	natstest "github.com/nats-io/nats-server/v2/test"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	"sre-platform/backend/internal/correlate"
 	"sre-platform/backend/internal/incidentqueue"
@@ -84,6 +84,56 @@ func TestClient_PublishPendingIncident_DeliversToConsumer(t *testing.T) {
 	}
 	if len(got.Signals) != 1 || got.Signals[0].Type != "CrashLoopBackOff" {
 		t.Fatalf("expected 1 CrashLoopBackOff signal in payload, got %+v", got.Signals)
+	}
+}
+
+func TestNewClient_BoundsAnExistingStreamWithoutResettingItsConsumer(t *testing.T) {
+	ctx := t.Context()
+	url := startTestNATS(t)
+	nc, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := js.CreateStream(ctx, jetstream.StreamConfig{
+		Name: incidentqueue.StreamName, Subjects: []string{incidentqueue.PendingSubject},
+		Storage: jetstream.FileStorage,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = stream.CreateConsumer(ctx, jetstream.ConsumerConfig{
+		Durable: "ai-diagnosis-worker", AckPolicy: jetstream.AckExplicitPolicy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = js.Publish(ctx, incidentqueue.PendingSubject, []byte("pending")); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		client, err := incidentqueue.NewClient(ctx, url, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.Close()
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := info.Config
+	if cfg.Retention != jetstream.LimitsPolicy || cfg.MaxAge != 24*time.Hour ||
+		cfg.MaxBytes != 512<<20 || cfg.Discard != jetstream.DiscardNew {
+		t.Fatalf("unexpected retention configuration: %+v", cfg)
+	}
+	if info.State.Msgs != 1 || info.State.Consumers != 1 {
+		t.Fatalf("applying limits lost the pending incident or its consumer: %+v", info.State)
 	}
 }
 

@@ -7,8 +7,9 @@
 // was written is put back and nothing is published, so the database, the
 // running policy and the audit log never disagree. The restore for each write
 // is registered before the write is issued, so a write that errors after it
-// committed is undone too. Writers are serialised by one mutex; readers do not
-// take it. A stored value that exists but is unreadable fails closed rather
+// committed is undone too. PostgreSQL credential updates use a database
+// transaction, and runtime credential reads use a consistent snapshot. A
+// stored policy value that exists but is unreadable fails closed rather
 // than falling back to the (possibly looser) env defaults.
 package settingsvc
 
@@ -79,8 +80,8 @@ type Service struct {
 	slackToken, slackSigning secretText
 	slackChannel             string
 
-	mu       sync.Mutex // serialises writers and policy loads
-	slackSeq uint64     // commit number of the latest Slack change; guarded by mu
+	mu       sync.RWMutex // serialises writers and policy loads, protects fallback credential snapshots
+	slackSeq uint64       // commit number of the latest Slack change; guarded by mu
 
 	listenerMu sync.RWMutex
 	listener   func(token, signingSecret, channel string)
@@ -268,20 +269,22 @@ func (u undoLog) run(ctx context.Context) error {
 // restore is idempotent, so running it after a write that never landed is
 // harmless.
 func (s *Service) putSetting(ctx context.Context, u *undoLog, key string, value any, actor string) error {
-	prev, found, err := s.getSetting(ctx, key)
-	if err != nil {
-		return err
-	}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return fmt.Errorf("settingsvc: encode %s: %w", key, err)
 	}
-	u.add(func(ctx context.Context) error {
-		if !found {
-			prev = json.RawMessage("null")
+	if u != nil {
+		prev, found, err := s.getSetting(ctx, key)
+		if err != nil {
+			return err
 		}
-		return s.st.PutSetting(ctx, key, prev, "")
-	})
+		u.add(func(ctx context.Context) error {
+			if !found {
+				prev = json.RawMessage("null")
+			}
+			return s.st.PutSetting(ctx, key, prev, "")
+		})
+	}
 	if err := s.st.PutSetting(ctx, key, raw, actor); err != nil {
 		return fmt.Errorf("settingsvc: store %s: %w", key, err)
 	}

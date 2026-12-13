@@ -15,6 +15,11 @@ import (
 const StreamName = "SAGE_INCIDENTS"
 const PendingSubject = "sage.incidents.pending"
 
+const (
+	incidentMaxAge   = 24 * time.Hour
+	incidentMaxBytes = 512 << 20 // Leave room on the chart's 1 GiB JetStream volume.
+)
+
 // PendingIncident is the JSON payload published to PendingSubject. ai/'s
 // consumer (ai/ai/models.py) must keep its field names in sync with the
 // `json` tags here — there is no shared schema, this struct and its Python
@@ -64,9 +69,15 @@ func NewClient(ctx context.Context, url, token string) (*Client, error) {
 		return nil, err
 	}
 	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-		Name:     StreamName,
-		Subjects: []string{PendingSubject},
-		Storage:  jetstream.FileStorage,
+		Name:      StreamName,
+		Subjects:  []string{PendingSubject},
+		Storage:   jetstream.FileStorage,
+		Retention: jetstream.LimitsPolicy,
+		MaxAge:    incidentMaxAge,
+		MaxBytes:  incidentMaxBytes,
+		// A full stream rejects the new publish so the reconciler can
+		// record a failed dispatch without evicting its existing backlog.
+		Discard: jetstream.DiscardNew,
 	}); err != nil {
 		nc.Close()
 		return nil, err

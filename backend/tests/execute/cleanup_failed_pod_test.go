@@ -87,7 +87,7 @@ func evictionReactor(cs *fake.Clientset, err error, calls *int) {
 }
 
 func cleanup(cs *fake.Clientset) error {
-	return execute.NewExecutor(cs).CleanupFailedPod(context.Background(), "shop", "web-abc-1")
+	return execute.NewExecutor(cs).CleanupFailedPod(context.Background(), "shop", "web-abc-1", "uid-1")
 }
 
 // A Failed pod with a controller is evicted with one Eviction whose
@@ -257,13 +257,13 @@ func TestCleanupFailedPod_AReadErrorIsAnErrorAndDeletesNothing(t *testing.T) {
 
 // Empty input touches nothing.
 func TestCleanupFailedPod_EmptyInputTouchesNothing(t *testing.T) {
-	for _, in := range [][2]string{{"", "p"}, {"shop", ""}, {"", ""}} {
+	for _, in := range [][3]string{{"", "p", "uid-1"}, {"shop", "", "uid-1"}, {"shop", "p", ""}} {
 		cs := fake.NewSimpleClientset(failedPod())
-		if err := execute.NewExecutor(cs).CleanupFailedPod(context.Background(), in[0], in[1]); err == nil {
-			t.Errorf("CleanupFailedPod(%q, %q) must refuse", in[0], in[1])
+		if err := execute.NewExecutor(cs).CleanupFailedPod(context.Background(), in[0], in[1], in[2]); err == nil {
+			t.Errorf("CleanupFailedPod(%q, %q, %q) must refuse", in[0], in[1], in[2])
 		}
 		if n := len(cs.Actions()); n != 0 {
-			t.Errorf("CleanupFailedPod(%q, %q) made %d API calls, want 0", in[0], in[1], n)
+			t.Errorf("CleanupFailedPod(%q, %q, %q) made %d API calls, want 0", in[0], in[1], in[2], n)
 		}
 	}
 }

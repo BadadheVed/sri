@@ -10,10 +10,11 @@ import (
 // Sentinel errors shared by every store implementation, so callers branch on
 // errors.Is and never on driver-specific text.
 var (
-	ErrNotFound    = errors.New("store: not found")
-	ErrEmailTaken  = errors.New("store: email already in use")
-	ErrSetupClosed = errors.New("store: setup already completed")
-	ErrConflict    = errors.New("store: conflict")
+	ErrNotFound      = errors.New("store: not found")
+	ErrEmailTaken    = errors.New("store: email already in use")
+	ErrSetupClosed   = errors.New("store: setup already completed")
+	ErrSetupRequired = errors.New("store: setup is required")
+	ErrConflict      = errors.New("store: conflict")
 )
 
 const (
@@ -39,6 +40,10 @@ type AuthStore interface {
 	CreateFirstAdmin(ctx context.Context, email, passwordHash, displayName string) (User, error)
 	// CreateUser returns ErrEmailTaken when the email is in use (case-insensitive).
 	CreateUser(ctx context.Context, email, passwordHash, displayName, role string) (User, error)
+	// CreateOAuthUser creates a passwordless viewer and links the verified
+	// identity atomically. It returns ErrSetupRequired on an empty system,
+	// ErrEmailTaken for an existing email, or ErrConflict for an owned identity.
+	CreateOAuthUser(ctx context.Context, provider, subject, email, displayName string) (User, error)
 	// UserByEmail matches case-insensitively; ErrNotFound if there is no such user.
 	UserByEmail(ctx context.Context, email string) (User, error)
 	UserByID(ctx context.Context, id string) (User, error)

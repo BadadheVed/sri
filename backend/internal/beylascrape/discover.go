@@ -26,10 +26,17 @@ func (s *Source) DiscoverPods(ctx context.Context) ([]string, error) {
 	return ips, nil
 }
 
-// podTarget is one scrapeable Beyla pod: key is its stable identity
-// ("namespace/name"), ip where to scrape it.
+// podTarget is one scrapeable Beyla pod. UID distinguishes a replacement
+// even if Kubernetes reuses its name and IP.
 type podTarget struct {
-	key, ip string
+	key, ip, uid string
+}
+
+func (p podTarget) identity() string {
+	if p.uid != "" {
+		return p.key + "@" + p.uid
+	}
+	return p.key
 }
 
 // discoverTargets is DiscoverPods keeping each pod's identity, so callers
@@ -48,7 +55,7 @@ func (s *Source) discoverTargets(ctx context.Context) ([]podTarget, error) {
 		if pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" {
 			continue
 		}
-		out = append(out, podTarget{key: pod.Namespace + "/" + pod.Name, ip: pod.Status.PodIP})
+		out = append(out, podTarget{key: pod.Namespace + "/" + pod.Name, ip: pod.Status.PodIP, uid: string(pod.UID)})
 	}
 	return out, nil
 }

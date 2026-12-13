@@ -86,6 +86,13 @@ cluster-scoped prerequisite):
 
 ## Incident consumer delivery limit
 
+`SAGE_INCIDENTS` retains messages for up to 24 hours and caps the stream at
+512 MiB on the default 1 GiB JetStream volume. When full, it rejects new
+publishes so the backend can retry and record a failed dispatch. Messages
+past the age limit expire regardless of acknowledgment, including exhausted
+deliveries and messages that remain pending during a long outage. The
+backend applies these limits to the existing stream on startup.
+
 `ai/` pulls pending incidents from the `SAGE_INCIDENTS` JetStream stream through
 the durable consumer `ai-diagnosis-worker`, and a message that keeps failing is
 delivered at most 5 times (`max_deliver`; an invalid message is dropped at once).

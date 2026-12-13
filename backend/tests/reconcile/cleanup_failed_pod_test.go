@@ -16,10 +16,12 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"sre-platform/backend/internal/analyze"
+	"sre-platform/backend/internal/execute"
 	"sre-platform/backend/internal/gate"
 	"sre-platform/backend/internal/policy"
 	"sre-platform/backend/internal/reconcile"
 	"sre-platform/backend/internal/signal"
+	"sre-platform/backend/internal/store"
 )
 
 func evictedDiagnosis(action string) analyze.Diagnosis {
@@ -645,5 +647,76 @@ func TestCleanupFailedPod_WithoutAClusterClientNothingIsDeleted(t *testing.T) {
 	}
 	if ev := h.auditDetails("failed_pod_evidence"); len(ev) != 1 || ev[0]["error"] == nil {
 		t.Fatalf("evidence audits = %v, want one noting the error", ev)
+	}
+}
+
+type failedPodAuditHook struct {
+	*store.MemoryStore
+	afterSave func() error
+}
+
+func (s failedPodAuditHook) WriteAudit(ctx context.Context, id, event string, detail map[string]any) error {
+	err := s.MemoryStore.WriteAudit(ctx, id, event, detail)
+	if err == nil && event == "failed_pod_evidence" {
+		return s.afterSave()
+	}
+	return err
+}
+
+type refuseFailedPodAudit struct{ *store.MemoryStore }
+
+func (s refuseFailedPodAudit) WriteAudit(ctx context.Context, id, event string, detail map[string]any) error {
+	if event == "failed_pod_evidence" {
+		return fmt.Errorf("audit unavailable")
+	}
+	return s.MemoryStore.WriteAudit(ctx, id, event, detail)
+}
+
+func TestCleanupFailedPod_PreservesPodWhenEvidenceAuditFails(t *testing.T) {
+	h := newPolicyHarness(t, gate.ModeAuto)
+	h.r = reconcile.New(refuseFailedPodAudit{h.store}, h.restarter, h.publisher, h.slack, h.clientset, h.mode, time.Minute, 200*time.Millisecond)
+	h.addPod(t, evictedPod("web-abc-1", "uid-1"))
+	h.deletesOnCleanup(t)
+
+	h.diagnoseEvicted("web-abc", "web-abc-1", evictedDiagnosis(analyze.ActionCleanupFailedPod))
+
+	if got := h.cleanedPods(); len(got) != 0 {
+		t.Fatalf("cleanup calls = %v, want none after a failed evidence write", got)
+	}
+	if _, err := h.clientset.CoreV1().Pods("team-a").Get(context.Background(), "web-abc-1", metav1.GetOptions{}); err != nil {
+		t.Fatalf("evidence pod missing: %v", err)
+	}
+	if a := h.store.Actions[soleActionID(t, h)]; a.Outcome != "not_executed" {
+		t.Errorf("action = %+v, want not_executed", a)
+	}
+}
+
+func TestCleanupFailedPod_PreservesReplacementThatAppearsAfterAudit(t *testing.T) {
+	ctx := context.Background()
+	h := newPolicyHarness(t, gate.ModeAuto)
+	pods := h.clientset.CoreV1().Pods("team-a")
+	h.addPod(t, evictedPod("web-abc-1", "old-uid"))
+	swapped := failedPodAuditHook{h.store, func() error {
+		if err := pods.Delete(ctx, "web-abc-1", metav1.DeleteOptions{}); err != nil {
+			return err
+		}
+		_, err := pods.Create(ctx, evictedPod("web-abc-1", "new-uid"), metav1.CreateOptions{})
+		return err
+	}}
+	h.r = reconcile.New(swapped, execute.NewExecutor(h.clientset), h.publisher, h.slack, h.clientset, h.mode, time.Minute, 200*time.Millisecond)
+
+	h.diagnoseEvicted("web-abc", "web-abc-1", evictedDiagnosis(analyze.ActionCleanupFailedPod))
+
+	replacement, err := pods.Get(ctx, "web-abc-1", metav1.GetOptions{})
+	if err != nil || replacement.UID != "new-uid" {
+		t.Fatalf("replacement = %v, err = %v", replacement, err)
+	}
+	for _, action := range h.clientset.Actions() {
+		if action.GetResource().Resource == "pods" && action.GetSubresource() == "eviction" {
+			t.Fatalf("replacement must not be evicted, got %v", action)
+		}
+	}
+	if a := h.store.Actions[soleActionID(t, h)]; a.Outcome != "resolved" {
+		t.Errorf("the original pod is gone, want resolved action, got %+v", a)
 	}
 }

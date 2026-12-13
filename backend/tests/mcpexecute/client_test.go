@@ -42,8 +42,9 @@ type setImagePullSecretOutput struct {
 }
 
 type cleanupFailedPodInput struct {
-	Namespace string `json:"namespace"`
-	Name      string `json:"name"`
+	Namespace   string `json:"namespace"`
+	Name        string `json:"name"`
+	ExpectedUID string `json:"expected_uid"`
 }
 
 type cleanupFailedPodOutput struct {
@@ -206,7 +207,7 @@ func startTestServer(t *testing.T, token string, clientset *fake.Clientset) *htt
 	}
 
 	cleanupFailedPod := func(ctx context.Context, req *mcp.CallToolRequest, input cleanupFailedPodInput) (*mcp.CallToolResult, cleanupFailedPodOutput, error) {
-		if err := executor.CleanupFailedPod(ctx, input.Namespace, input.Name); err != nil {
+		if err := executor.CleanupFailedPod(ctx, input.Namespace, input.Name, input.ExpectedUID); err != nil {
 			return nil, cleanupFailedPodOutput{}, err
 		}
 		return nil, cleanupFailedPodOutput{Status: "cleaned_up"}, nil
@@ -935,7 +936,7 @@ func TestClient_CleanupFailedPod_EvictsTheFailedPod(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	if err := client.CleanupFailedPod(ctx, "shop", "web-abc-1"); err != nil {
+	if err := client.CleanupFailedPod(ctx, "shop", "web-abc-1", "uid-web-abc-1"); err != nil {
 		t.Fatalf("CleanupFailedPod: %v", err)
 	}
 	var evicted []*policyv1.Eviction
@@ -963,7 +964,7 @@ func TestClient_CleanupFailedPod_SurfacesTheRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	if err := client.CleanupFailedPod(ctx, "shop", "web-abc-2"); err == nil || !strings.Contains(err.Error(), "not Failed") {
+	if err := client.CleanupFailedPod(ctx, "shop", "web-abc-2", "uid-web-abc-2"); err == nil || !strings.Contains(err.Error(), "not Failed") {
 		t.Fatalf("want the refusal, got: %v", err)
 	}
 	for _, a := range clientset.Actions() {
@@ -981,7 +982,46 @@ func TestClient_CleanupFailedPod_AGonePodIsASuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	if err := client.CleanupFailedPod(ctx, "shop", "web-abc-1"); err != nil {
+	if err := client.CleanupFailedPod(ctx, "shop", "web-abc-1", "uid-web-abc-1"); err != nil {
 		t.Errorf("a gone pod must succeed, got %v", err)
+	}
+}
+
+func TestClient_CleanupFailedPod_LeavesReplacementWithUnauditedUID(t *testing.T) {
+	ctx := context.Background()
+	clientset := fake.NewSimpleClientset(failedControlledPod("web-abc-1", corev1.PodFailed))
+	ts := startTestServer(t, "test-token", clientset)
+	client, err := mcpexecute.NewClient(ctx, ts.URL, "test-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.CleanupFailedPod(ctx, "shop", "web-abc-1", "original-uid"); err != nil {
+		t.Fatalf("the original pod is gone, got %v", err)
+	}
+	for _, action := range clientset.Actions() {
+		if action.GetVerb() != "get" {
+			t.Fatalf("different pod UID must leave the new pod untouched, got %v", action)
+		}
+	}
+}
+
+func TestClient_CleanupFailedPod_LegacyServerRejectsUnauditedEviction(t *testing.T) {
+	type legacyInput struct {
+		Namespace string `json:"namespace"`
+		Name      string `json:"name"`
+	}
+	s := mcp.NewServer(&mcp.Implementation{Name: "legacy", Version: "1"}, nil)
+	mcp.AddTool(s, &mcp.Tool{Name: "cleanup_failed_pod"}, func(context.Context, *mcp.CallToolRequest, legacyInput) (*mcp.CallToolResult, cleanupFailedPodOutput, error) {
+		t.Error("legacy executor should refuse the request before the eviction handler")
+		return nil, cleanupFailedPodOutput{}, nil
+	})
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil))
+	defer ts.Close()
+	client, err := mcpexecute.NewClient(context.Background(), ts.URL, "test-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.CleanupFailedPod(context.Background(), "shop", "web-abc-1", "audited-uid"); err == nil {
+		t.Fatal("legacy executor accepted an unsupported UID precondition")
 	}
 }

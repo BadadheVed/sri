@@ -56,7 +56,7 @@ func (s *Source) fetch(ctx context.Context, pod podTarget) (string, time.Time, e
 		text, err := s.scrapeOne(ctx, pod.ip)
 		return text, time.Now(), err
 	}
-	key := pod.key + "@" + pod.ip
+	key := pod.identity() + "@" + pod.ip
 	s.cacheMu.Lock()
 	if e, ok := s.cache[key]; ok {
 		select {

@@ -19,6 +19,7 @@ import (
 type GetPodLogsInput struct {
 	Namespace string `json:"namespace" jsonschema:"the pod's namespace"`
 	Name      string `json:"name" jsonschema:"the pod's name"`
+	Container string `json:"container,omitempty" jsonschema:"container name from describe_pod; specify the affected container for a multi-container pod"`
 	TailLines int64  `json:"tail_lines,omitempty" jsonschema:"how many lines from the end of the log to return: default 50, at most 100; ask for 50 or fewer"`
 	Previous  bool   `json:"previous,omitempty" jsonschema:"true to read the previous container instance (the one that crashed) instead of the running one; use it for crash loops"`
 }
@@ -100,7 +101,7 @@ func main() {
 	}
 
 	getPodLogs := func(ctx context.Context, req *mcp.CallToolRequest, input GetPodLogsInput) (*mcp.CallToolResult, GetPodLogsOutput, error) {
-		logs, err := introspect.GetPodLogs(ctx, clientset, input.Namespace, input.Name, input.TailLines, input.Previous)
+		logs, err := introspect.GetPodLogs(ctx, clientset, input.Namespace, input.Name, input.Container, input.TailLines, input.Previous)
 		if err != nil {
 			slog.Error("get_pod_logs failed", "namespace", input.Namespace, "name", input.Name, "error", err)
 			return nil, GetPodLogsOutput{}, err

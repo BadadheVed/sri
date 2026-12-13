@@ -41,9 +41,11 @@ func Delta(prev, curr []Bucket) (delta []Bucket, reset bool, err error) {
 
 	delta = make([]Bucket, len(curr))
 	for i := range curr {
-		delta[i] = Bucket{
-			UpperBound:      curr[i].UpperBound,
-			CumulativeCount: curr[i].CumulativeCount - prev[i].CumulativeCount,
+		delta[i].UpperBound = curr[i].UpperBound
+		// Exporter races can temporarily move one bucket backwards while the
+		// total still rises. Avoid turning that into an unsigned overflow.
+		if curr[i].CumulativeCount >= prev[i].CumulativeCount {
+			delta[i].CumulativeCount = curr[i].CumulativeCount - prev[i].CumulativeCount
 		}
 	}
 	return delta, false, nil

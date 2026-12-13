@@ -3,6 +3,7 @@ package httpserver
 
 import (
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"sync"
@@ -182,6 +183,9 @@ func (h *MetricsHub) Publish(key metricsagg.SeriesKey, result histogramquantile.
 func formatQuantiles(qs map[float64]float64) map[string]float64 {
 	out := make(map[string]float64, len(qs))
 	for q, v := range qs {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
 		out[strconv.FormatFloat(q, 'g', -1, 64)] = v
 	}
 	return out

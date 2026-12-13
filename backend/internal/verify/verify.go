@@ -68,11 +68,9 @@ func isReady(p corev1.Pod) bool {
 }
 
 // CheckDeploymentRolledOut polls the named Deployment until its rollout has
-// finished (UpdatedReplicas and ReadyReplicas both equal the desired
-// replica count, and the controller has observed the latest spec
-// generation) or timeout elapses. Used by the four Deployment-targeting
-// actions; CheckPodHealthy remains restart_pod's own check since it
-// verifies a specific replacement pod by label, not a whole rollout.
+// finished or its timeout elapses. The Deployment controller must have
+// observed the latest generation and all active replicas must use the
+// updated template and be available.
 //
 // An empty deploymentName is treated as unverifiable and returns (false,
 // nil) immediately, mirroring CheckPodHealthy's empty-labels guard.
@@ -106,8 +104,10 @@ func rolledOut(d *appsv1.Deployment) bool {
 		desired = *d.Spec.Replicas
 	}
 	return d.Status.ObservedGeneration >= d.Generation &&
+		d.Status.Replicas == desired &&
 		d.Status.UpdatedReplicas == desired &&
-		d.Status.ReadyReplicas == desired
+		d.Status.AvailableReplicas == desired &&
+		(d.Status.TerminatingReplicas == nil || *d.Status.TerminatingReplicas == 0)
 }
 
 // CheckCronJobSuspended reads the named CronJob once and reports whether

@@ -45,9 +45,9 @@ type Remediator interface {
 	// the Deployment's pod template imagePullSecrets.
 	SetImagePullSecret(ctx context.Context, namespace, deployment, secretName string) error
 	// CleanupFailedPod removes one dead (Failed, controller-owned) pod through the
-	// Eviction API (UID precondition, no delete verb); a pod
+	// Eviction API, using the UID recorded in the evidence audit. A pod
 	// already gone is success.
-	CleanupFailedPod(ctx context.Context, namespace, podName string) error
+	CleanupFailedPod(ctx context.Context, namespace, podName, expectedUID string) error
 }
 
 // IncidentPublisher dispatches a newly-detected, not-yet-diagnosed incident
@@ -927,11 +927,7 @@ func (r *Reconciler) execute(ctx context.Context, incident correlate.Incident, d
 		}
 		return choice.Deployment, r.restarter.SetImagePullSecret(ctx, incident.Namespace, choice.Deployment, choice.SecretName)
 	case analyze.ActionCleanupFailedPod:
-		if len(diagnosis.ActionParams) != 0 {
-			return "", fmt.Errorf("cleanup_failed_pod: takes no action_params")
-		}
-		// The pod is the incident's own, never one the model names.
-		return "", r.restarter.CleanupFailedPod(ctx, incident.Namespace, incident.Name)
+		return "", fmt.Errorf("cleanup_failed_pod requires audited pod evidence")
 	default:
 		return "", fmt.Errorf("unrecognized recommended_action %q", diagnosis.RecommendedAction)
 	}

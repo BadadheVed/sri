@@ -1,11 +1,7 @@
 // backend/internal/metricsagg/noopsource.go
 package metricsagg
 
-import (
-	"context"
-
-	"sre-platform/backend/internal/histogramquantile"
-)
+import "context"
 
 // NoopSource is a placeholder Source that reports zero series on every
 // poll. It exists so main.go can wire up the full Aggregator -> Sink ->
@@ -14,6 +10,6 @@ import (
 // one-line change in main.go; nothing else changes.
 type NoopSource struct{}
 
-func (NoopSource) Poll(ctx context.Context) (map[SeriesKey]histogramquantile.Sample, error) {
-	return map[SeriesKey]histogramquantile.Sample{}, nil
+func (NoopSource) Poll(ctx context.Context) (PodSamples, error) {
+	return nil, nil
 }

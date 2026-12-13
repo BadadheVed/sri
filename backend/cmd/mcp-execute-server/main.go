@@ -98,8 +98,9 @@ type SetImagePullSecretOutput struct {
 }
 
 type CleanupFailedPodInput struct {
-	Namespace string `json:"namespace" jsonschema:"the pod's namespace"`
-	Name      string `json:"name" jsonschema:"the dead pod's own name"`
+	Namespace   string `json:"namespace" jsonschema:"the pod's namespace"`
+	Name        string `json:"name" jsonschema:"the dead pod's own name"`
+	ExpectedUID string `json:"expected_uid" jsonschema:"the UID of the pod recorded in the evidence audit"`
 }
 type CleanupFailedPodOutput struct {
 	Status string `json:"status" jsonschema:"'cleaned_up' once the pod is evicted or already gone"`
@@ -213,7 +214,7 @@ func main() {
 	}
 
 	cleanupFailedPod := func(ctx context.Context, req *mcp.CallToolRequest, input CleanupFailedPodInput) (*mcp.CallToolResult, CleanupFailedPodOutput, error) {
-		if err := executor.CleanupFailedPod(ctx, input.Namespace, input.Name); err != nil {
+		if err := executor.CleanupFailedPod(ctx, input.Namespace, input.Name, input.ExpectedUID); err != nil {
 			slog.Error("cleanup_failed_pod failed", "namespace", input.Namespace, "name", input.Name, "error", err)
 			return nil, CleanupFailedPodOutput{}, err
 		}
@@ -233,7 +234,7 @@ func main() {
 	mcp.AddTool(server, &mcp.Tool{Name: "loosen_probes", Description: "Raises timing fields (timeout_seconds, failure_threshold, initial_delay_seconds, period_seconds) of one probe (liveness, readiness or startup) on every container of the pod's owning Deployment that has it. Never lowers a value and never adds a probe; errors when nothing would change. Refuses a paused Deployment."}, loosenProbes)
 	mcp.AddTool(server, &mcp.Tool{Name: "suspend_cronjob", Description: "Resolves the failed Job's owning CronJob and sets spec.suspend=true so it starts no new Jobs; touches no other field and no Job. Refuses a Job with no CronJob owner, and refuses unless the CronJob's 3 newest Jobs all failed. Already suspended is a no-op. It contains the failure, it does not fix it."}, suspendCronJob)
 	mcp.AddTool(server, &mcp.Tool{Name: "set_image_pull_secret", Description: "Adds secret_name to the imagePullSecrets of the Deployment's pod template; never removes or reorders an entry and touches no other field. Refuses a name that is not a valid Secret name or that no Pod or ServiceAccount in the namespace already uses as a pull secret. Already present is a no-op. Never reads a Secret."}, setImagePullSecret)
-	mcp.AddTool(server, &mcp.Tool{Name: "cleanup_failed_pod", Description: "Removes ONE pod object that is dead: its phase is Failed (for example after a node-pressure eviction) and it has a controller owner. Re-reads the pod first and refuses a pod that is not Failed, has no controller or is already being deleted; it goes through the Eviction API with a UID precondition so a new pod with the same name is never touched, and never falls back to a delete. Already gone is a no-op. Touches no other object."}, cleanupFailedPod)
+	mcp.AddTool(server, &mcp.Tool{Name: "cleanup_failed_pod", Description: "Evicts one controller-owned Failed pod using its audited UID. The tool re-reads the pod and uses the UID as an eviction precondition. If the pod is absent or a different UID has the same name, the tool succeeds without eviction."}, cleanupFailedPod)
 
 	handler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		return server

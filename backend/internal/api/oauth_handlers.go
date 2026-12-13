@@ -208,24 +208,19 @@ func (s *Server) oauthAccount(ctx context.Context, provider, subject, email, nam
 		return store.User{}, s.oauthStoreFailure(provider, "lookup email")
 	}
 
-	n, err := s.store.CountUsers(ctx)
-	if err != nil {
-		return store.User{}, s.oauthStoreFailure(provider, "count users")
-	}
-	if !s.cfg.AllowSignup || n == 0 {
+	if !s.cfg.AllowSignup {
 		return store.User{}, oauthSignupClosed
 	}
 
-	user, err = s.store.CreateUser(ctx, email, "", oauthDisplayName(name, email), store.RoleViewer)
+	user, err = s.store.CreateOAuthUser(ctx, provider, subject, email, oauthDisplayName(name, email))
 	switch {
 	case errors.Is(err, store.ErrEmailTaken):
 		// Created by a concurrent request between our check and our insert.
 		return store.User{}, oauthEmailInUse
+	case errors.Is(err, store.ErrSetupRequired):
+		return store.User{}, oauthSignupClosed
 	case err != nil:
-		return store.User{}, s.oauthStoreFailure(provider, "create user")
-	}
-	if err := s.store.LinkOAuthIdentity(ctx, provider, subject, user.ID); err != nil {
-		return store.User{}, s.oauthStoreFailure(provider, "link identity")
+		return store.User{}, s.oauthStoreFailure(provider, "create OAuth account")
 	}
 	return user, ""
 }

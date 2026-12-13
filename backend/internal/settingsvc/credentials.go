@@ -176,12 +176,44 @@ func (s *Service) loadPublic(ctx context.Context) (publicValue, error) {
 	if err != nil || !found {
 		return publicValue{}, err
 	}
+	return decodePublic(raw), nil
+}
+
+func decodePublic(raw json.RawMessage) publicValue {
+	if len(raw) == 0 {
+		return publicValue{}
+	}
 	var v publicValue
 	if err := json.Unmarshal(raw, &v); err != nil {
 		slog.Error("ignoring corrupt stored setting", "key", keyCredentialsPublic, "error", err)
-		return publicValue{}, nil
+		return publicValue{}
 	}
-	return v, nil
+	return v
+}
+
+func (s *Service) readCredentialSnapshot(ctx context.Context, names ...string) (publicValue, map[string]store.Credential, error) {
+	if st, ok := s.st.(store.CredentialSnapshots); ok {
+		raw, credentials, err := st.ReadCredentialSnapshot(ctx, keyCredentialsPublic, names)
+		if err != nil {
+			return publicValue{}, nil, fmt.Errorf("settingsvc: read credential snapshot: %w", err)
+		}
+		return decodePublic(raw), credentials, nil
+	}
+	pub, err := s.loadPublic(ctx)
+	if err != nil {
+		return publicValue{}, nil, err
+	}
+	credentials := make(map[string]store.Credential, len(names))
+	for _, name := range names {
+		credential, found, err := s.st.GetCredential(ctx, name)
+		if err != nil {
+			return publicValue{}, nil, fmt.Errorf("settingsvc: read %s: %w", name, err)
+		}
+		if found {
+			credentials[name] = credential
+		}
+	}
+	return pub, credentials, nil
 }
 
 // CredentialsStatus reports what is configured and where it comes from. With
@@ -266,13 +298,49 @@ type slackNotice struct {
 // applyCredentials does everything that needs the writer lock. When the update
 // changed a Slack field and a listener is registered it also reads the
 // effective Slack values back, still under the lock and on a context detached
-// from the request, so the notice carries exactly this writer's committed
-// state (never another writer's uncommitted or rolled-back values) and a client
-// that disconnects after the commit cannot suppress it.
+// from the request. The listener sees committed values even if the client
+// disconnects after the commit.
 func (s *Service) applyCredentials(ctx context.Context, actor string, in CredentialsUpdate) (*slackNotice, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	var fields []string
+	if st, ok := s.st.(store.CredentialSnapshots); ok {
+		if err := st.UpdateCredentialSnapshot(ctx, func(txCtx context.Context) error {
+			var err error
+			fields, err = s.persistCredentials(txCtx, actor, in, false)
+			return err
+		}); err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		fields, err = s.persistCredentials(ctx, actor, in, true)
+		if err != nil {
+			return nil, err
+		}
+	}
+	slackChanged := false
+	for _, f := range fields {
+		if strings.HasPrefix(f, "slack.") {
+			slackChanged = true
+		}
+	}
+	if !slackChanged || !s.hasListener() {
+		return nil, nil
+	}
+	dctx, cancel := detach(ctx)
+	defer cancel()
+	token, signingSecret, channel, err := s.SlackEffective(dctx)
+	if err != nil {
+		slog.Error("slack credentials changed but could not be read back; listener not notified", "error", err)
+		return nil, nil
+	}
+	s.slackSeq++
+	return &slackNotice{seq: s.slackSeq, token: token, signingSecret: signingSecret, channel: channel}, nil
+}
+
+func (s *Service) persistCredentials(ctx context.Context, actor string, in CredentialsUpdate, compensate bool) ([]string, error) {
 	cur, err := s.loadPublic(ctx)
 	if err != nil {
 		return nil, err
@@ -309,8 +377,12 @@ func (s *Service) applyCredentials(ctx context.Context, actor string, in Credent
 	}
 
 	var undo undoLog
+	var restore *undoLog
+	if compensate {
+		restore = &undo
+	}
 	if next != cur {
-		if err := s.putSetting(ctx, &undo, keyCredentialsPublic, next, actor); err != nil {
+		if err := s.putSetting(ctx, restore, keyCredentialsPublic, next, actor); err != nil {
 			return nil, undo.fail(ctx, "credentials update", err)
 		}
 	}
@@ -321,7 +393,7 @@ func (s *Service) applyCredentials(ctx context.Context, actor string, in Credent
 		if auto {
 			f.update = SecretUpdate{Clear: true}
 		}
-		did, err := s.applySecret(ctx, &undo, actor, f)
+		did, err := s.applySecret(ctx, restore, actor, f)
 		if err != nil {
 			return nil, undo.fail(ctx, "credentials update", err)
 		}
@@ -345,24 +417,7 @@ func (s *Service) applyCredentials(ctx context.Context, actor string, in Credent
 		return nil, err
 	}
 
-	slackChanged := false
-	for _, f := range changed {
-		if strings.HasPrefix(f, "slack.") {
-			slackChanged = true
-		}
-	}
-	if !slackChanged || !s.hasListener() {
-		return nil, nil
-	}
-	dctx, cancel := detach(ctx)
-	defer cancel()
-	token, signingSecret, channel, err := s.SlackEffective(dctx)
-	if err != nil {
-		slog.Error("slack credentials changed but could not be read back; listener not notified", "error", err)
-		return nil, nil
-	}
-	s.slackSeq++
-	return &slackNotice{seq: s.slackSeq, token: token, signingSecret: signingSecret, channel: channel}, nil
+	return changed, nil
 }
 
 // applySecret reports whether it changed anything. Errors name the credential,
@@ -372,20 +427,24 @@ func (s *Service) applySecret(ctx context.Context, undo *undoLog, actor string, 
 	if !f.update.Set && !f.update.Clear {
 		return false, nil
 	}
-	prev, found, err := s.st.GetCredential(ctx, f.cred)
-	if err != nil {
-		return false, fmt.Errorf("settingsvc: read %s: %w", f.cred, err)
-	}
-	if f.update.Clear && !found {
-		return false, nil
-	}
-	undo.add(func(ctx context.Context) error {
-		if !found {
-			return s.st.DeleteCredential(ctx, f.cred)
+	if undo != nil || f.update.Clear {
+		prev, found, err := s.st.GetCredential(ctx, f.cred)
+		if err != nil {
+			return false, fmt.Errorf("settingsvc: read %s: %w", f.cred, err)
 		}
-		// The original updated_by is not recoverable from CredentialMeta.
-		return s.st.PutCredential(ctx, f.cred, prev.Ciphertext, prev.Nonce, prev.KeyVersion, prev.Last4, "")
-	})
+		if f.update.Clear && !found {
+			return false, nil
+		}
+		if undo != nil {
+			undo.add(func(ctx context.Context) error {
+				if !found {
+					return s.st.DeleteCredential(ctx, f.cred)
+				}
+				// The original updated_by is not recoverable from CredentialMeta.
+				return s.st.PutCredential(ctx, f.cred, prev.Ciphertext, prev.Nonce, prev.KeyVersion, prev.Last4, "")
+			})
+		}
+	}
 	if f.update.Clear {
 		if err := s.st.DeleteCredential(ctx, f.cred); err != nil {
 			return false, fmt.Errorf("settingsvc: delete %s: %w", f.cred, err)
@@ -402,46 +461,30 @@ func (s *Service) applySecret(ctx context.Context, undo *undoLog, actor string, 
 	return true, nil
 }
 
-// openSecret returns a stored secret's plaintext, or found=false if none is
-// stored. A row that will not open (wrong key, or a ciphertext moved from
-// another credential) is an error that names only the credential.
-func (s *Service) openSecret(ctx context.Context, name string) (value string, found bool, err error) {
-	c, ok, err := s.st.GetCredential(ctx, name)
-	if err != nil {
-		return "", false, fmt.Errorf("settingsvc: read %s: %w", name, err)
-	}
-	if !ok {
-		return "", false, nil
-	}
-	plain, err := s.box.Open(name, c.Ciphertext, c.Nonce, c.KeyVersion)
-	if err != nil {
-		return "", false, fmt.Errorf("settingsvc: stored credential %s is unreadable: %w", name, err)
-	}
-	return string(plain), true, nil
-}
-
 // SlackEffective returns the Slack values in force: each stored value if set,
-// else its env fallback. On error it returns no values at all. It does not
-// take the writer lock, so called directly it can observe a concurrent update
-// part way through; the listener is handed values read under the lock.
+// else its env fallback. On error it returns no values at all. The
+// PostgreSQL read uses a snapshot, and the listener's read on other stores
+// stays under the service's writer lock.
 func (s *Service) SlackEffective(ctx context.Context) (token, signingSecret, channel string, err error) {
 	token, signingSecret, channel = s.slackToken.get(), s.slackSigning.get(), s.slackChannel
 	if s.box == nil {
 		return token, signingSecret, channel, nil
 	}
-	if v, ok, err := s.openSecret(ctx, CredSlackBotToken); err != nil {
-		return "", "", "", err
-	} else if ok {
-		token = v
-	}
-	if v, ok, err := s.openSecret(ctx, CredSlackSigningSecret); err != nil {
-		return "", "", "", err
-	} else if ok {
-		signingSecret = v
-	}
-	pub, err := s.loadPublic(ctx)
+	pub, credentials, err := s.readCredentialSnapshot(ctx, CredSlackBotToken, CredSlackSigningSecret)
 	if err != nil {
 		return "", "", "", err
+	}
+	for _, field := range []struct {
+		name string
+		dest *string
+	}{{CredSlackBotToken, &token}, {CredSlackSigningSecret, &signingSecret}} {
+		if c, ok := credentials[field.name]; ok {
+			plain, err := s.box.Open(field.name, c.Ciphertext, c.Nonce, c.KeyVersion)
+			if err != nil {
+				return "", "", "", fmt.Errorf("settingsvc: stored credential %s is unreadable: %w", field.name, err)
+			}
+			*field.dest = string(plain)
+		}
 	}
 	if pub.SlackChannel != "" {
 		channel = pub.SlackChannel

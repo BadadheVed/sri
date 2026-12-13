@@ -135,6 +135,36 @@ func (s *PostgresStore) CreateUser(ctx context.Context, email, passwordHash, dis
 	return u, nil
 }
 
+func (s *PostgresStore) CreateOAuthUser(ctx context.Context, provider, subject, email, displayName string) (User, error) {
+	var user User
+	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, firstAdminLockKey); err != nil {
+			return err
+		}
+		u, err := scanUser(tx.QueryRow(ctx,
+			`INSERT INTO users (email, display_name, role)
+			 SELECT $1::text, $2::text, 'viewer' WHERE EXISTS (SELECT 1 FROM users)
+			 RETURNING `+returningUser, email, displayName))
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return ErrSetupRequired
+		case pgErrCode(err) == pgUniqueViolation:
+			return ErrEmailTaken
+		case err != nil:
+			return err
+		}
+		if err := linkOAuthIdentity(ctx, tx, provider, subject, u.ID); err != nil {
+			return err
+		}
+		user = u
+		return nil
+	})
+	if err != nil {
+		return User{}, err
+	}
+	return user, nil
+}
+
 func (s *PostgresStore) UserByEmail(ctx context.Context, email string) (User, error) {
 	u, err := scanUser(s.pool.QueryRow(ctx,
 		`SELECT `+userColumns+` FROM users u WHERE lower(u.email) = lower($1)`, email))
@@ -225,7 +255,13 @@ func (s *PostgresStore) UserByOAuthIdentity(ctx context.Context, provider, subje
 }
 
 func (s *PostgresStore) LinkOAuthIdentity(ctx context.Context, provider, subject, userID string) error {
-	_, err := s.pool.Exec(ctx,
+	return linkOAuthIdentity(ctx, s.pool, provider, subject, userID)
+}
+
+func linkOAuthIdentity(ctx context.Context, db interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, provider, subject, userID string) error {
+	_, err := db.Exec(ctx,
 		`INSERT INTO oauth_identities (provider, subject, user_id) VALUES ($1,$2,$3)`,
 		provider, subject, userID)
 	switch pgErrCode(err) {

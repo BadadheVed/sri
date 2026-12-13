@@ -83,7 +83,8 @@ func rolledOutDeployment(name string, replicas int32) *appsv1.Deployment {
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", Generation: 1},
 		Spec:       appsv1.DeploymentSpec{Replicas: &replicas},
 		Status: appsv1.DeploymentStatus{
-			ObservedGeneration: 1, UpdatedReplicas: replicas, ReadyReplicas: replicas,
+			ObservedGeneration: 1, Replicas: replicas, UpdatedReplicas: replicas,
+			ReadyReplicas: replicas, AvailableReplicas: replicas,
 		},
 	}
 }
@@ -101,13 +102,13 @@ func TestCheckDeploymentRolledOut_ReturnsTrueWhenFullyRolledOut(t *testing.T) {
 	}
 }
 
-func TestCheckDeploymentRolledOut_ReturnsFalseWhenReadyReplicasBehind(t *testing.T) {
+func TestCheckDeploymentRolledOut_ReturnsFalseWhenAvailableReplicasBehind(t *testing.T) {
 	ctx := context.Background()
 	deployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", Generation: 1},
 		Spec:       appsv1.DeploymentSpec{Replicas: ptrInt32(3)},
 		Status: appsv1.DeploymentStatus{
-			ObservedGeneration: 1, UpdatedReplicas: 3, ReadyReplicas: 1,
+			ObservedGeneration: 1, Replicas: 3, UpdatedReplicas: 3, ReadyReplicas: 3, AvailableReplicas: 1,
 		},
 	}
 	clientset := fake.NewSimpleClientset(deployment)
@@ -117,7 +118,23 @@ func TestCheckDeploymentRolledOut_ReturnsFalseWhenReadyReplicasBehind(t *testing
 		t.Fatalf("CheckDeploymentRolledOut: %v", err)
 	}
 	if rolledOut {
-		t.Error("expected rolledOut=false when ReadyReplicas < desired")
+		t.Error("expected rolledOut=false while ready pods have not met the availability requirement")
+	}
+}
+
+func TestCheckDeploymentRolledOut_RejectsRemainingOldReplicas(t *testing.T) {
+	for _, status := range []appsv1.DeploymentStatus{
+		{ObservedGeneration: 1, Replicas: 3, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 2},
+		{ObservedGeneration: 1, Replicas: 2, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 2, TerminatingReplicas: ptrInt32(1)},
+	} {
+		deployment := rolledOutDeployment("web", 2)
+		deployment.Status = status
+		clientset := fake.NewSimpleClientset(deployment)
+
+		done, err := verify.CheckDeploymentRolledOut(context.Background(), clientset, "default", "web", 0, time.Second)
+		if err != nil || done {
+			t.Errorf("status %+v yielded rolledOut=%v err=%v, want false without error", status, done, err)
+		}
 	}
 }
 
@@ -127,7 +144,7 @@ func TestCheckDeploymentRolledOut_ReturnsFalseWhenObservedGenerationStale(t *tes
 		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", Generation: 1},
 		Spec:       appsv1.DeploymentSpec{Replicas: ptrInt32(3)},
 		Status: appsv1.DeploymentStatus{
-			ObservedGeneration: 0, UpdatedReplicas: 3, ReadyReplicas: 3,
+			ObservedGeneration: 0, Replicas: 3, UpdatedReplicas: 3, ReadyReplicas: 3, AvailableReplicas: 3,
 		},
 	}
 	clientset := fake.NewSimpleClientset(deployment)

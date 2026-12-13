@@ -56,55 +56,33 @@ func NewSource(clientset kubernetes.Interface, httpClient *http.Client, cfg Conf
 	return &Source{clientset: clientset, httpClient: httpClient, cfg: cfg, cache: map[string]*cacheEntry{}}
 }
 
-// Poll implements metricsagg.Source: discover the current Beyla pods,
-// scrape and parse each one's /metrics, and sum bucket counts across
-// every pod that contributes to the same SeriesKey — a service's replicas
-// are typically spread across nodes, so its total traffic is only visible
-// by combining each node's own Beyla instance.
-//
-// An individual pod that fails to discover-list, scrape, or parse is
-// logged and skipped rather than failing the whole poll, matching
-// metricsagg.Aggregator's own log-and-continue philosophy — one
-// unreachable or misbehaving Beyla pod shouldn't blank out every other
-// series in this tick.
-func (s *Source) Poll(ctx context.Context) (map[metricsagg.SeriesKey]histogramquantile.Sample, error) {
+// Poll keeps cumulative counters separate until each pod's delta and rate
+// can be computed. Failed scrapes leave the pod's previous baseline intact.
+func (s *Source) Poll(ctx context.Context) (metricsagg.PodSamples, error) {
 	pods, err := s.discoverTargets(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	now := time.Now()
-	combined := make(map[metricsagg.SeriesKey][]histogramquantile.Bucket)
+	poll := make(metricsagg.PodSamples, len(pods))
 	for _, pod := range pods {
-		podIP := pod.ip
-		text, _, err := s.fetch(ctx, pod)
+		identity := pod.identity()
+		poll[identity] = nil
+		text, at, err := s.fetch(ctx, pod)
 		if err != nil {
-			slog.Warn("beylascrape: scraping pod failed, skipping", "pod_ip", podIP, "error", err)
+			slog.Warn("beylascrape: scraping pod failed, skipping", "pod_ip", pod.ip, "error", err)
 			continue
 		}
 		series, err := ParseMetrics(text)
 		if err != nil {
-			slog.Warn("beylascrape: parsing pod metrics failed, skipping", "pod_ip", podIP, "error", err)
+			slog.Warn("beylascrape: parsing pod metrics failed, skipping", "pod_ip", pod.ip, "error", err)
 			continue
 		}
+		samples := make(map[metricsagg.SeriesKey]histogramquantile.Sample, len(series))
 		for key, buckets := range series {
-			if existing, ok := combined[key]; ok {
-				summed, err := sumBuckets(existing, buckets)
-				if err != nil {
-					slog.Warn("beylascrape: merging series across pods failed, dropping this pod's contribution",
-						"pod_ip", podIP, "namespace", key.Namespace, "service", key.Service, "route", key.Route, "method", key.Method, "error", err)
-					continue
-				}
-				combined[key] = summed
-			} else {
-				combined[key] = buckets
-			}
+			samples[key] = histogramquantile.Sample{Buckets: buckets, Time: at}
 		}
+		poll[identity] = samples
 	}
-
-	result := make(map[metricsagg.SeriesKey]histogramquantile.Sample, len(combined))
-	for key, buckets := range combined {
-		result[key] = histogramquantile.Sample{Buckets: buckets, Time: now}
-	}
-	return result, nil
+	return poll, nil
 }

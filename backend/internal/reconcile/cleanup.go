@@ -94,7 +94,7 @@ type evidenceKind int
 const (
 	evidenceOK           evidenceKind = iota // Failed, controller-owned, not being deleted: go on
 	evidenceGone                             // NotFound
-	evidenceReadError                        // the read failed: do not delete
+	evidenceUnavailable                      // the evidence could not be read or stored: do not delete
 	evidenceNotFailed                        // any phase but Failed: quiet skip, never evict
 	evidenceNoController                     // a bare pod: quiet skip, never evict
 	evidenceDeleting                         // has a deletionTimestamp: wait for it to go
@@ -104,15 +104,15 @@ const (
 type failedPodEvidence struct {
 	kind evidenceKind
 	uid  string
-	err  error // set for evidenceReadError
+	err  error // set for evidenceUnavailable
 }
 
 // recordFailedPodEvidence reads the dead pod with the backend's own client and
 // writes the failed_pod_evidence audit entry BEFORE anything is evicted: its
 // status reason and message (each cut to maxEvidenceChars), phase, node, owner
 // and UID. Whatever it finds, including a failed read, is audited, and the
-// caller acts on the kind: only evidenceOK is evicted. The executor re-checks
-// phase, controller and deletionTimestamp itself as the second line.
+// caller acts on the kind: only evidenceOK is evicted after the audit commits.
+// The executor re-checks UID, phase, controller and deletionTimestamp itself.
 func (r *Reconciler) recordFailedPodEvidence(ctx context.Context, incident correlate.Incident, incidentID string) failedPodEvidence {
 	detail := map[string]any{"pod": incident.Name, "namespace": incident.Namespace}
 	var ev failedPodEvidence
@@ -129,7 +129,7 @@ func (r *Reconciler) recordFailedPodEvidence(ctx context.Context, incident corre
 		ev.kind = evidenceGone
 		detail["error"] = "pod not found: it is already gone"
 	case err != nil:
-		ev.kind = evidenceReadError
+		ev.kind = evidenceUnavailable
 		ev.err = fmt.Errorf("could not read the pod: %w", err)
 		detail["error"] = ev.err.Error()
 	default:
@@ -158,6 +158,9 @@ func (r *Reconciler) recordFailedPodEvidence(ctx context.Context, incident corre
 	}
 	if werr := r.store.WriteAudit(ctx, incidentID, "failed_pod_evidence", detail); werr != nil {
 		slog.Error("WriteAudit failed", "incident_id", incidentID, "error", werr)
+		if ev.kind == evidenceOK {
+			return failedPodEvidence{kind: evidenceUnavailable, err: fmt.Errorf("could not preserve failed pod evidence: %w", werr)}
+		}
 	}
 	return ev
 }
@@ -182,7 +185,7 @@ func (r *Reconciler) cleanupAndVerify(ctx context.Context, incident correlate.In
 		// Nothing left to read or evict: what the action was for is already true.
 		r.markCleanupResolved(ctx, incident, incidentID, actionID, "already_gone")
 		return
-	case evidenceReadError:
+	case evidenceUnavailable:
 		r.failRemediation(ctx, incident, incidentID, actionID, "", "", diag, "remediation_failed", "not_executed",
 			label+" was NOT run for pod "+incident.Namespace+"/"+incident.Name+": "+slackapproval.EscapeMrkdwn(ev.err.Error())+"; manual intervention is required", ev.err)
 		return
@@ -205,7 +208,7 @@ func (r *Reconciler) cleanupAndVerify(ctx context.Context, incident correlate.In
 		return
 	}
 
-	if _, err := r.execute(ctx, incident, diag, approvedChoice{}); err != nil {
+	if err := r.restarter.CleanupFailedPod(ctx, incident.Namespace, incident.Name, ev.uid); err != nil {
 		r.recordExecutionFailure(ctx, incident, incidentID, actionID, "", "", diag, label, err)
 		return
 	}

@@ -106,12 +106,11 @@ func (e *Executor) ScaleDeployment(ctx context.Context, namespace, podName strin
 	return deploymentName, nil
 }
 
-// PatchResources bumps memory and/or CPU limits on every container in the
-// owning Deployment's pod template. At least one of memoryLimit/cpuLimit
-// must be non-empty — ai/ enforces this upstream (see investigate.py); this
-// re-checks as defense-in-depth. Uses a strategic-merge patch keyed on
-// container name so requests, and whichever of memory/cpu wasn't given, are
-// left untouched.
+// PatchResources raises memory and CPU limits below the requested values on
+// the owning Deployment's pod template. It also sets requested limits where
+// none exist. A versioned strategic merge preserves higher limits, requests,
+// and fields the caller omitted, including when another writer edits the
+// Deployment during the operation.
 func (e *Executor) PatchResources(ctx context.Context, namespace, podName, memoryLimit, cpuLimit string) (string, error) {
 	if memoryLimit == "" && cpuLimit == "" {
 		return "", fmt.Errorf("patch resources: at least one of memoryLimit or cpuLimit is required")
@@ -120,43 +119,64 @@ func (e *Executor) PatchResources(ctx context.Context, namespace, podName, memor
 	if err != nil {
 		return "", err
 	}
-	deployment, err := e.clientset.AppsV1().Deployments(namespace).Get(ctx, deploymentName, metav1.GetOptions{})
-	if err != nil {
-		return deploymentName, fmt.Errorf("patch resources: get deployment %s/%s: %w", namespace, deploymentName, err)
-	}
-
-	limits := map[string]string{}
+	limits := make(corev1.ResourceList, 2)
 	if memoryLimit != "" {
-		if _, err := resource.ParseQuantity(memoryLimit); err != nil {
+		q, err := resource.ParseQuantity(memoryLimit)
+		if err != nil {
 			return deploymentName, fmt.Errorf("patch resources: invalid memory quantity %q: %w", memoryLimit, err)
 		}
-		limits["memory"] = memoryLimit
+		if q.Sign() < 0 {
+			return deploymentName, fmt.Errorf("patch resources: memory limit must be non-negative")
+		}
+		limits[corev1.ResourceMemory] = q
 	}
 	if cpuLimit != "" {
-		if _, err := resource.ParseQuantity(cpuLimit); err != nil {
+		q, err := resource.ParseQuantity(cpuLimit)
+		if err != nil {
 			return deploymentName, fmt.Errorf("patch resources: invalid cpu quantity %q: %w", cpuLimit, err)
 		}
-		limits["cpu"] = cpuLimit
+		if q.Sign() < 0 {
+			return deploymentName, fmt.Errorf("patch resources: cpu limit must be non-negative")
+		}
+		limits[corev1.ResourceCPU] = q
 	}
 
-	containerPatches := make([]map[string]any, 0, len(deployment.Spec.Template.Spec.Containers))
-	for _, c := range deployment.Spec.Template.Spec.Containers {
-		containerPatches = append(containerPatches, map[string]any{
-			"name":      c.Name,
-			"resources": map[string]any{"limits": limits},
+	deployments := e.clientset.AppsV1().Deployments(namespace)
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		deployment, err := deployments.Get(ctx, deploymentName, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("patch resources: get deployment %s/%s: %w", namespace, deploymentName, err)
+		}
+		containerPatches := make([]map[string]any, 0, len(deployment.Spec.Template.Spec.Containers))
+		for _, container := range deployment.Spec.Template.Spec.Containers {
+			raised := corev1.ResourceList{}
+			for name, proposed := range limits {
+				if current, exists := container.Resources.Limits[name]; !exists || current.Cmp(proposed) < 0 {
+					raised[name] = proposed
+				}
+			}
+			if len(raised) != 0 {
+				containerPatches = append(containerPatches, map[string]any{
+					"name": container.Name, "resources": map[string]any{"limits": raised},
+				})
+			}
+		}
+		if len(containerPatches) == 0 {
+			return nil
+		}
+		patch, err := json.Marshal(map[string]any{
+			"metadata": map[string]string{"resourceVersion": deployment.ResourceVersion},
+			"spec":     map[string]any{"template": map[string]any{"spec": map[string]any{"containers": containerPatches}}},
 		})
-	}
-	patch := map[string]any{
-		"spec": map[string]any{"template": map[string]any{"spec": map[string]any{"containers": containerPatches}}},
-	}
-	patchBytes, err := json.Marshal(patch)
-	if err != nil {
-		return deploymentName, fmt.Errorf("patch resources: marshal patch: %w", err)
-	}
-	if _, err := e.clientset.AppsV1().Deployments(namespace).Patch(ctx, deploymentName, types.StrategicMergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
-		return deploymentName, fmt.Errorf("patch resources: patch deployment %s/%s: %w", namespace, deploymentName, err)
-	}
-	return deploymentName, nil
+		if err != nil {
+			return fmt.Errorf("patch resources: marshal patch: %w", err)
+		}
+		if _, err := deployments.Patch(ctx, deploymentName, types.StrategicMergePatchType, patch, metav1.PatchOptions{}); err != nil {
+			return fmt.Errorf("patch resources: patch deployment %s/%s: %w", namespace, deploymentName, err)
+		}
+		return nil
+	})
+	return deploymentName, err
 }
 
 // RollbackDeployment reverts the Deployment owning podName to the
@@ -513,14 +533,13 @@ func (e *Executor) SetImagePullSecret(ctx context.Context, namespace, deployment
 //   - it has no deletionTimestamp (it is already on its way out).
 //
 // It goes through the Eviction API like RestartPod (so no new RBAC verb), with
-// DeleteOptions on the Eviction carrying a UID precondition for the pod it just
-// read: a new pod that took the name since is never touched, and that conflict
-// is an error that is not retried. The API server deletes a terminal pod
-// without a PodDisruptionBudget check. A pod that is already gone is a
-// successful no-op, since a remediation must be safe to retry.
-func (e *Executor) CleanupFailedPod(ctx context.Context, namespace, podName string) error {
-	if namespace == "" || podName == "" {
-		return fmt.Errorf("cleanup failed pod: namespace and pod name are required")
+// DeleteOptions on the Eviction carrying the UID whose evidence was stored.
+// A pod that is already gone, including one replaced under the same name, is
+// a successful no-op. The API server deletes a terminal pod without a
+// PodDisruptionBudget check.
+func (e *Executor) CleanupFailedPod(ctx context.Context, namespace, podName, expectedUID string) error {
+	if namespace == "" || podName == "" || expectedUID == "" {
+		return fmt.Errorf("cleanup failed pod: namespace, pod name and audited UID are required")
 	}
 	pod, err := e.clientset.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -528,6 +547,9 @@ func (e *Executor) CleanupFailedPod(ctx context.Context, namespace, podName stri
 	}
 	if err != nil {
 		return fmt.Errorf("cleanup failed pod: get pod %s/%s: %w", namespace, podName, err)
+	}
+	if string(pod.UID) != expectedUID {
+		return nil
 	}
 	if pod.Status.Phase != corev1.PodFailed {
 		return fmt.Errorf("cleanup failed pod: pod %s/%s is not Failed (phase %q), so it is not removed; needs a human", namespace, podName, pod.Status.Phase)
@@ -539,7 +561,7 @@ func (e *Executor) CleanupFailedPod(ctx context.Context, namespace, podName stri
 		return fmt.Errorf("cleanup failed pod: pod %s/%s is already being deleted", namespace, podName)
 	}
 
-	uid := pod.UID
+	uid := types.UID(expectedUID)
 	err = e.clientset.CoreV1().Pods(namespace).EvictV1(ctx, &policyv1.Eviction{
 		ObjectMeta:    metav1.ObjectMeta{Name: podName, Namespace: namespace},
 		DeleteOptions: &metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}},

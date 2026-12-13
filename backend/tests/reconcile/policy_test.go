@@ -79,7 +79,7 @@ func newPolicyHarness(t *testing.T, mode gate.Mode) *policyHarness {
 	// (named by restarter.deploymentName below) verifies as resolved.
 	worker := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "team-a"},
-		Status:     appsv1.DeploymentStatus{UpdatedReplicas: 1, ReadyReplicas: 1},
+		Status:     appsv1.DeploymentStatus{Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
 	}
 	clientset := fake.NewSimpleClientset(ready, worker)
 	slackClient := slackapproval.NewClient("xoxb-test", "#sre", "signing-secret", h.server.Client())

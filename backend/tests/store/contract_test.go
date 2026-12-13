@@ -53,6 +53,7 @@ func runContract(t *testing.T, newStore func(t *testing.T) store.Full) {
 		{"session delete and delete all for user", contractSessionDelete},
 		{"disabled user session is not found", contractSessionDisabledUser},
 		{"oauth identity link and conflict", contractOAuth},
+		{"oauth signup links identity atomically", contractOAuthSignup},
 		{"in-cluster seed is idempotent", contractInClusterSeed},
 		{"in-cluster seed refused when an agent owns the name", contractInClusterSeedNameTaken},
 		{"agent cluster create list and conflict", contractAgentClusters},

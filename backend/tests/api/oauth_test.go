@@ -814,12 +814,18 @@ func TestOAuthCallback_NeverCreatesAnAdmin(t *testing.T) {
 	}
 }
 
-// A store that fails mid-flow must give the generic failure, with the detail in
-// the log only.
-type failingLinkStore struct{ *store.MemoryStore }
+// One failed signup must leave the address usable for the next callback.
+type failingOAuthStore struct {
+	*store.MemoryStore
+	failNext bool
+}
 
-func (failingLinkStore) LinkOAuthIdentity(context.Context, string, string, string) error {
-	return errors.New("pq: could not link octo@example.com (password=hunter2)")
+func (s *failingOAuthStore) CreateOAuthUser(ctx context.Context, provider, subject, email, name string) (store.User, error) {
+	if s.failNext {
+		s.failNext = false
+		return store.User{}, errors.New("pq: could not link octo@example.com (password=hunter2)")
+	}
+	return s.MemoryStore.CreateOAuthUser(ctx, provider, subject, email, name)
 }
 
 func TestOAuthCallback_StoreFailureIsGeneric(t *testing.T) {
@@ -829,7 +835,7 @@ func TestOAuthCallback_StoreFailureIsGeneric(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	idp := newFakeIdP(t)
-	st := failingLinkStore{store.NewMemoryStore()}
+	st := &failingOAuthStore{MemoryStore: store.NewMemoryStore(), failNext: true}
 	e := newEnvWith(t, st, func(c *api.Config) {
 		c.AllowSignup = true
 		c.OAuth = api.OAuthConfig{RedirectBase: testOrigin, GitHub: api.OAuthProviderConfig{ClientID: "gh-client-id", ClientSecret: oauthClientSecret}}
@@ -848,6 +854,7 @@ func TestOAuthCallback_StoreFailureIsGeneric(t *testing.T) {
 	if strings.Contains(logs.String(), "hunter2") || strings.Contains(logs.String(), "octo@example.com") {
 		t.Errorf("log carries store detail or an email: %s", logs.String())
 	}
+	sessionCookie(t, o.signIn("github", ""))
 }
 
 // ---- logging ----

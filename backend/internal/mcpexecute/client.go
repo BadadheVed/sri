@@ -200,12 +200,12 @@ func (c *Client) SetImagePullSecret(ctx context.Context, namespace, deployment, 
 	return err
 }
 
-// CleanupFailedPod asks the server to remove one dead pod through the Eviction
+// CleanupFailedPod asks the server to remove the audited pod through the Eviction
 // API: it re-checks that the pod is Failed, has a controller and is the same
 // pod (UID) before it evicts.
 // A pod already gone is a success.
-func (c *Client) CleanupFailedPod(ctx context.Context, namespace, podName string) error {
-	_, err := c.callTool(ctx, "cleanup_failed_pod", map[string]any{"namespace": namespace, "name": podName})
+func (c *Client) CleanupFailedPod(ctx context.Context, namespace, podName, expectedUID string) error {
+	_, err := c.callTool(ctx, "cleanup_failed_pod", map[string]any{"namespace": namespace, "name": podName, "expected_uid": expectedUID})
 	return err
 }
 

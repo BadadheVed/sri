@@ -152,7 +152,7 @@ func (c *countingRestarter) SetImagePullSecret(_ context.Context, namespace, dep
 	return nil
 }
 
-func (c *countingRestarter) CleanupFailedPod(_ context.Context, namespace, podName string) error {
+func (c *countingRestarter) CleanupFailedPod(_ context.Context, namespace, podName, _ string) error {
 	c.mu.Lock()
 	hook := c.onCleanup
 	failWith := c.failWith
@@ -731,7 +731,8 @@ func TestReconciler_OnDiagnosis_ScaleDeploymentDispatchesAndVerifiesRollout(t *t
 		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", Generation: 1},
 		Spec:       appsv1.DeploymentSpec{Replicas: &replicas},
 		Status: appsv1.DeploymentStatus{
-			ObservedGeneration: 1, UpdatedReplicas: replicas, ReadyReplicas: replicas,
+			ObservedGeneration: 1, Replicas: replicas, UpdatedReplicas: replicas,
+			ReadyReplicas: replicas, AvailableReplicas: replicas,
 		},
 	}
 	clientset := fake.NewSimpleClientset(deployment)
@@ -839,7 +840,7 @@ func TestReconciler_OnDiagnosis_RolloutRestartDispatchesAndVerifiesTheRollout(t 
 	clientset := fake.NewSimpleClientset(&appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
 		Spec:       appsv1.DeploymentSpec{Replicas: &replicas},
-		Status:     appsv1.DeploymentStatus{UpdatedReplicas: 2, ReadyReplicas: 2},
+		Status:     appsv1.DeploymentStatus{Replicas: 2, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 2},
 	})
 	memStore := store.NewMemoryStore()
 	restarter := &countingRestarter{deploymentName: "web"}

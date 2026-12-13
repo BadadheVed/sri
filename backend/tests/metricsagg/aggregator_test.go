@@ -4,6 +4,7 @@ package metricsagg_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 type fakePoll struct {
 	samples map[metricsagg.SeriesKey]histogramquantile.Sample
+	pods    metricsagg.PodSamples
 	err     error
 }
 
@@ -29,7 +31,7 @@ type fakeSource struct {
 
 func newFakeSource(polls ...fakePoll) *fakeSource { return &fakeSource{polls: polls} }
 
-func (f *fakeSource) Poll(ctx context.Context) (map[metricsagg.SeriesKey]histogramquantile.Sample, error) {
+func (f *fakeSource) Poll(ctx context.Context) (metricsagg.PodSamples, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	idx := f.calls
@@ -37,7 +39,15 @@ func (f *fakeSource) Poll(ctx context.Context) (map[metricsagg.SeriesKey]histogr
 		idx = len(f.polls) - 1
 	}
 	f.calls++
-	return f.polls[idx].samples, f.polls[idx].err
+	poll := f.polls[idx]
+	if poll.pods != nil {
+		pods := make(metricsagg.PodSamples, len(poll.pods))
+		for pod, samples := range poll.pods {
+			pods[pod] = maps.Clone(samples)
+		}
+		return pods, poll.err
+	}
+	return metricsagg.PodSamples{"pod": maps.Clone(poll.samples)}, poll.err
 }
 
 func (f *fakeSource) callCount() int {
@@ -141,6 +151,49 @@ func TestAggregator_Tick_SecondPollComputesDeltaAgainstFirst(t *testing.T) {
 		if math.Abs(got.Quantiles[q]-want) > 1e-9 {
 			t.Errorf("Quantiles[%v] = %v, want %v", q, got.Quantiles[q], want)
 		}
+	}
+}
+
+func TestAggregator_Tick_PodMissResetAndReplacementDoNotCorruptOtherRates(t *testing.T) {
+	key := metricsagg.SeriesKey{Namespace: "prod", Service: "api", Route: "/orders", Method: "GET"}
+	base := time.Now()
+	sample := func(fast, total uint64, second int) map[metricsagg.SeriesKey]histogramquantile.Sample {
+		return map[metricsagg.SeriesKey]histogramquantile.Sample{key: {
+			Buckets: []histogramquantile.Bucket{
+				{UpperBound: 10, CumulativeCount: fast},
+				{UpperBound: 20, CumulativeCount: total},
+				{UpperBound: math.Inf(1), CumulativeCount: total},
+			},
+			Time: base.Add(time.Duration(second) * time.Second),
+		}}
+	}
+	source := newFakeSource(
+		fakePoll{pods: metricsagg.PodSamples{"a": sample(1000, 1000, 0), "b": sample(0, 1000, 0)}},
+		fakePoll{pods: metricsagg.PodSamples{"a": sample(1010, 1010, 1), "b": nil}},
+		fakePoll{pods: metricsagg.PodSamples{"a": sample(1030, 1030, 3), "b": sample(0, 1030, 3)}},
+		fakePoll{pods: metricsagg.PodSamples{"a": sample(1040, 1040, 4), "b": sample(1, 3, 4)}},
+		fakePoll{pods: metricsagg.PodSamples{"a": sample(1050, 1050, 5), "new-b": sample(0, 990, 5)}},
+	)
+	sink := &recordingSink{}
+	agg := metricsagg.New(source, sink, []float64{0.5})
+	for range 5 {
+		agg.Tick(context.Background())
+	}
+	calls := sink.snapshot()
+	if len(calls) != 5 {
+		t.Fatalf("got %d reports, want one per poll", len(calls))
+	}
+	for i, want := range []float64{0, 10, 20, 13, 10} {
+		got := calls[i].result
+		if got.RequestsPerSecond != want || got.Reset != (i == 3) {
+			t.Errorf("poll %d: result %+v, want rate %v, reset=%v", i, got, want, i == 3)
+		}
+	}
+	if got := calls[2].result.Quantiles[0.5]; math.Abs(got-11.666666666666666) > 1e-9 {
+		t.Errorf("recovered combined delta median = %v, want 11.666...", got)
+	}
+	if got := calls[4].result.Quantiles[0.5]; got != 5 {
+		t.Errorf("replacement's historical data changed median to %v, want 5", got)
 	}
 }
 

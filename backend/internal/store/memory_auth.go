@@ -56,6 +56,28 @@ func (s *MemoryStore) CreateUser(ctx context.Context, email, passwordHash, displ
 	return s.addUserLocked(email, passwordHash, displayName, role)
 }
 
+func (s *MemoryStore) CreateOAuthUser(ctx context.Context, provider, subject, email, displayName string) (User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return User{}, err
+	}
+	if len(s.Users) == 0 {
+		return User{}, ErrSetupRequired
+	}
+	key := oauthKey(provider, subject)
+	u, err := s.addUserLocked(email, "", displayName, RoleViewer)
+	if err != nil {
+		return User{}, err
+	}
+	if _, exists := s.oauth[key]; exists {
+		delete(s.Users, u.ID)
+		return User{}, ErrConflict
+	}
+	s.oauth[key] = u.ID
+	return u, nil
+}
+
 func (s *MemoryStore) UserByEmail(ctx context.Context, email string) (User, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

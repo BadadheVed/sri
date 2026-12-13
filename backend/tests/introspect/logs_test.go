@@ -141,7 +141,7 @@ func TestGetPodLogs_ClampsTheTailAndBoundsTheBytes(t *testing.T) {
 	}{{0, 50}, {-5, 50}, {1, 1}, {50, 50}, {100, 100}, {101, 100}, {100000, 100}}
 	for _, tc := range cases {
 		cs := logClient("a\n")
-		if _, err := introspect.GetPodLogs(bg, cs, "default", "web-1", tc.asked, false); err != nil {
+		if _, err := introspect.GetPodLogs(bg, cs, "default", "web-1", "", tc.asked, false); err != nil {
 			t.Fatalf("GetPodLogs(%d): %v", tc.asked, err)
 		}
 		opts := lastLogOptions(t, cs)
@@ -154,14 +154,14 @@ func TestGetPodLogs_ClampsTheTailAndBoundsTheBytes(t *testing.T) {
 	}
 }
 
-func TestGetPodLogs_PreviousReachesTheRequest(t *testing.T) {
+func TestGetPodLogs_ContainerAndPreviousReachTheRequest(t *testing.T) {
 	for _, previous := range []bool{false, true} {
 		cs := logClient("a\n")
-		if _, err := introspect.GetPodLogs(bg, cs, "default", "web-1", 20, previous); err != nil {
+		if _, err := introspect.GetPodLogs(bg, cs, "default", "web-1", "app", 20, previous); err != nil {
 			t.Fatalf("GetPodLogs: %v", err)
 		}
-		if got := lastLogOptions(t, cs).Previous; got != previous {
-			t.Errorf("previous=%v reached the request as %v", previous, got)
+		if opts := lastLogOptions(t, cs); opts.Container != "app" || opts.Previous != previous {
+			t.Errorf("expected container app and previous=%v, got %+v", previous, opts)
 		}
 	}
 }
@@ -172,7 +172,7 @@ func TestGetPodLogs_ReadsAtMostTheByteCapEvenWhenTheServerIgnoresLimitBytes(t *t
 		fmt.Fprintf(&b, "line-%05d\n", i)
 	}
 	cs := logClient(b.String())
-	got, err := introspect.GetPodLogs(bg, cs, "default", "web-1", 100, false)
+	got, err := introspect.GetPodLogs(bg, cs, "default", "web-1", "", 100, false)
 	if err != nil {
 		t.Fatalf("GetPodLogs: %v", err)
 	}
@@ -188,7 +188,7 @@ func TestGetPodLogs_ReadsAtMostTheByteCapEvenWhenTheServerIgnoresLimitBytes(t *t
 // model must be told, otherwise it reads the last line it sees as the latest.
 func TestGetPodLogs_SaysSoWhenTheByteCapCutTheRead(t *testing.T) {
 	cs := logClient(strings.Repeat("x", 300*1024) + "\nnewest\n")
-	got, err := introspect.GetPodLogs(bg, cs, "default", "web-1", 100, false)
+	got, err := introspect.GetPodLogs(bg, cs, "default", "web-1", "", 100, false)
 	if err != nil {
 		t.Fatalf("GetPodLogs: %v", err)
 	}
@@ -203,7 +203,7 @@ func TestGetPodLogs_SaysSoWhenTheByteCapCutTheRead(t *testing.T) {
 
 func TestGetPodLogs_NoWarningWhenTheLogFitsTheCap(t *testing.T) {
 	cs := logClient("a\nb\n")
-	got, err := introspect.GetPodLogs(bg, cs, "default", "web-1", 100, false)
+	got, err := introspect.GetPodLogs(bg, cs, "default", "web-1", "", 100, false)
 	if err != nil {
 		t.Fatalf("GetPodLogs: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestGetPodLogs_NoWarningWhenTheLogFitsTheCap(t *testing.T) {
 
 func TestGetPodLogs_ReturnsTheCondensedLogs(t *testing.T) {
 	cs := logClient("boom\nboom\nboom\n" + strings.Repeat("z", 400) + "\n")
-	got, err := introspect.GetPodLogs(bg, cs, "default", "web-1", 50, false)
+	got, err := introspect.GetPodLogs(bg, cs, "default", "web-1", "", 50, false)
 	if err != nil {
 		t.Fatalf("GetPodLogs: %v", err)
 	}

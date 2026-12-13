@@ -3,6 +3,7 @@ package httpserver_test
 
 import (
 	"context"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -73,6 +74,35 @@ func TestMetricsHub_RegisterBroadcastUnregister_HappyPath(t *testing.T) {
 
 	conn.Close()
 	waitForClientCount(t, hub, 0)
+}
+
+func TestMetricsHub_OmitsUnavailableQuantilesAndKeepsSocketOpen(t *testing.T) {
+	hub := httpserver.NewMetricsHub()
+	server := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	defer server.Close()
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL(server), nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	waitForClientCount(t, hub, 1)
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+
+	key := metricsagg.SeriesKey{Namespace: "prod", Service: "api", Route: "/a", Method: "GET"}
+	hub.Publish(key, histogramquantile.Result{Quantiles: map[float64]float64{0.5: math.NaN(), 0.9: math.Inf(1)}})
+	hub.Publish(key, histogramquantile.Result{Quantiles: map[float64]float64{0.5: 0.02}, RequestsPerSecond: 3})
+	for i, want := range []float64{0, 3} {
+		var got struct {
+			Quantiles map[string]float64 `json:"quantiles"`
+			Rate      float64            `json:"requests_per_second"`
+		}
+		if err := conn.ReadJSON(&got); err != nil {
+			t.Fatalf("read %d: %v", i, err)
+		}
+		if got.Rate != want || len(got.Quantiles) != i || (i > 0 && got.Quantiles["0.5"] != 0.02) {
+			t.Errorf("frame %d = %+v", i, got)
+		}
+	}
 }
 
 func TestMetricsHub_DisconnectDetectedViaReadError(t *testing.T) {

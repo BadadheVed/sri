@@ -2,6 +2,7 @@ package execute_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -577,6 +578,75 @@ func TestPatchResources_UpdatesLimitsOnAllContainersPreservingRequests(t *testin
 	}
 }
 
+func TestPatchResources_RaisesEachLimitIndependently(t *testing.T) {
+	ctx := context.Background()
+	app, sidecar, unlimited := containerFixture("app"), containerFixture("sidecar"), containerFixture("unlimited")
+	sidecar.Resources.Limits[corev1.ResourceMemory] = resource.MustParse("2Gi")
+	app.Resources.Limits[corev1.ResourceCPU] = resource.MustParse("2")
+	unlimited.Resources.Limits = nil
+	deployment, rs, pod, podName := deploymentOwnerChain("web", "dep-uid-1", []corev1.Container{app, sidecar, unlimited})
+	clientset := fake.NewSimpleClientset(deployment, rs, pod)
+	executor := execute.NewExecutor(clientset)
+
+	if _, err := executor.PatchResources(ctx, "default", podName, "1Gi", "1500m"); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := clientset.AppsV1().Deployments("default").Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][2]string{"app": {"1Gi", "2"}, "sidecar": {"2Gi", "1500m"}, "unlimited": {"1Gi", "1500m"}}
+	for _, container := range updated.Spec.Template.Spec.Containers {
+		for i, resourceName := range []corev1.ResourceName{corev1.ResourceMemory, corev1.ResourceCPU} {
+			got := container.Resources.Limits[resourceName]
+			if expected := resource.MustParse(want[container.Name][i]); !got.Equal(expected) {
+				t.Errorf("%s %s = %s, want %s", container.Name, resourceName, got.String(), expected.String())
+			}
+		}
+	}
+
+	clientset.ClearActions()
+	if _, err := executor.PatchResources(ctx, "default", podName, "1024Mi", "1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range clientset.Actions() {
+		if action.Matches("patch", "deployments") {
+			t.Fatalf("lower or equal limits should be a no-op, got %+v", action)
+		}
+	}
+}
+
+func TestPatchResources_RechecksLimitsAfterDeploymentConflict(t *testing.T) {
+	ctx := context.Background()
+	deployment, rs, pod, podName := deploymentOwnerChain("web", "dep-uid-1", []corev1.Container{containerFixture("app")})
+	deployment.ResourceVersion = "1"
+	clientset := fake.NewSimpleClientset(deployment, rs, pod)
+	patches := 0
+	clientset.PrependReactor("patch", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		patches++
+		var patch struct{ Metadata metav1.ObjectMeta }
+		if err := json.Unmarshal(action.(k8stesting.PatchAction).GetPatch(), &patch); err != nil {
+			t.Fatal(err)
+		}
+		if patch.Metadata.ResourceVersion != "1" {
+			t.Fatalf("resource version = %q, want 1", patch.Metadata.ResourceVersion)
+		}
+		newer := deployment.DeepCopy()
+		newer.ResourceVersion = "2"
+		newer.Spec.Template.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("2Gi")
+		if err := clientset.Tracker().Update(appsv1.SchemeGroupVersion.WithResource("deployments"), newer, "default"); err != nil {
+			t.Fatal(err)
+		}
+		return true, nil, apierrors.NewConflict(appsv1.Resource("deployments"), deployment.Name, errors.New("edited concurrently"))
+	})
+	if _, err := execute.NewExecutor(clientset).PatchResources(ctx, "default", podName, "1Gi", ""); err != nil {
+		t.Fatal(err)
+	}
+	if patches != 1 {
+		t.Fatalf("patches = %d, want only the original conflicted patch", patches)
+	}
+}
+
 func TestPatchResources_RejectsInvalidQuantity(t *testing.T) {
 	ctx := context.Background()
 	containers := []corev1.Container{containerFixture("app")}
@@ -618,6 +688,23 @@ func TestPatchResources_RejectsWhenBothLimitsEmpty(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "memoryLimit") || !strings.Contains(err.Error(), "cpuLimit") {
 		t.Errorf("expected error to mention memoryLimit/cpuLimit (proving it returned before resolving the pod), got: %v", err)
+	}
+}
+
+func TestPatchResources_RejectsNegativeLimitsBeforeComparing(t *testing.T) {
+	deployment, rs, pod, podName := deploymentOwnerChain("web", "dep-uid-1", []corev1.Container{containerFixture("app")})
+	clientset := fake.NewSimpleClientset(deployment, rs, pod)
+	executor := execute.NewExecutor(clientset)
+
+	for _, limits := range [][2]string{{"-1Gi", ""}, {"", "-1m"}} {
+		if _, err := executor.PatchResources(context.Background(), "default", podName, limits[0], limits[1]); err == nil || !strings.Contains(err.Error(), "non-negative") {
+			t.Errorf("limits %q returned %v, want a non-negative quantity error", limits, err)
+		}
+	}
+	for _, action := range clientset.Actions() {
+		if action.Matches("patch", "deployments") {
+			t.Fatalf("invalid limits should never patch, got %+v", action)
+		}
 	}
 }
 

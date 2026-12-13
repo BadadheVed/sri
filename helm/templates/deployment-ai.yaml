@@ -3,6 +3,10 @@
 # provider), so unlike every other component in this chart it needs no
 # ServiceAccount/RBAC either — it never talks to the Kubernetes API
 # directly, only through mcp-readonly-server.
+{{- $concurrency := int .Values.ai.diagnosisConcurrency }}
+{{- if and (gt $concurrency 1) (ne (int .Values.ai.replicaCount) 1) }}
+{{- fail "ai.diagnosisConcurrency above 1 requires ai.replicaCount=1" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -12,6 +16,10 @@ metadata:
     {{- include "sage.ai.selectorLabels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.ai.replicaCount }}
+  {{- if gt $concurrency 1 }}
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "sage.ai.selectorLabels" . | nindent 6 }}

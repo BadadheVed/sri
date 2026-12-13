@@ -2,7 +2,7 @@ import { render, screen, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import AppLayout from '@/app/(app)/layout'
 import { ApiError } from '@/lib/api'
-import { getMe, serverRequest } from '@/lib/api-server'
+import { getClusters, getMe } from '@/lib/api-server'
 import type { Cluster } from '@/lib/types'
 import { admin, inCluster, stagingCluster } from './shell-fixtures'
 
@@ -24,14 +24,14 @@ jest.mock('next/navigation', () => ({
   useRouter: () => mockRouter,
   useSearchParams: () => mockSearch,
 }))
-jest.mock('@/lib/api-server', () => ({ getMe: jest.fn(), serverRequest: jest.fn() }))
+jest.mock('@/lib/api-server', () => ({ getClusters: jest.fn(), getMe: jest.fn() }))
 jest.mock('@/lib/api', () => ({
   ...jest.requireActual('@/lib/api'),
   auth: { logout: jest.fn() },
 }))
 
 const me = getMe as jest.MockedFunction<typeof getMe>
-const request = serverRequest as jest.MockedFunction<typeof serverRequest>
+const request = jest.mocked(getClusters)
 
 const UNREACHABLE = 'SAGE could not reach its backend. Check that it is running, then reload this page.'
 const FAILED = 'SAGE could not load the cluster list. Reload this page, and check the backend log if it keeps happening.'
@@ -44,10 +44,7 @@ async function renderLayout(children: React.ReactNode = <p>page body</p>) {
 const rail = () => screen.getByRole('complementary', { name: 'Sidebar' })
 
 function clustersReply(value: Cluster[] | null) {
-  request.mockImplementation(async (path: string) => {
-    if (path === '/clusters') return value
-    throw new Error(`unexpected request ${path}`)
-  })
+  request.mockResolvedValue(value)
 }
 
 beforeEach(() => {
@@ -75,7 +72,6 @@ describe('app layout', () => {
     test('asks for the cluster list once, through the server client', async () => {
       await renderLayout()
       expect(request).toHaveBeenCalledTimes(1)
-      expect(request).toHaveBeenCalledWith('/clusters')
     })
 
     test('renders the page inside <main id="main">', async () => {

@@ -402,6 +402,12 @@ async def test_one_usage_line_is_logged_with_the_summed_tokens_and_tool_calls(ca
 
     lines = [r.getMessage() for r in caplog.records if "diagnosis_usage" in r.getMessage()]
     assert lines == ["diagnosis_usage incident=incident-1 input_tokens=3700 output_tokens=150 tool_calls=2"]
+    timing = next(r.message for r in caplog.records if r.message.startswith("diagnosis_agent_timing "))
+    fields = dict(word.split("=", 1) for word in timing.split()[1:])
+    assert fields["model_calls"] == "3"
+    assert fields["tool_calls"] == "2"
+    assert float(fields["model_ms"]) >= 0
+    assert float(fields["tool_ms"]) >= 0
     assert meter.used == 3850
 
 

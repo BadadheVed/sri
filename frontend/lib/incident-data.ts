@@ -1,17 +1,13 @@
 // Server-side loading shared by the Overview and Incidents pages: one place
 // that decides what a failed call turns into, so the pages stay thin.
 
-import { cache } from "react";
 import { notFound, redirect } from "next/navigation";
 import { ApiError } from "@/lib/api";
-import { serverRequest } from "@/lib/api-server";
+import { getClusters, serverRequest } from "@/lib/api-server";
 import { resolveActiveCluster } from "@/lib/cluster-context";
 import type { Cluster } from "@/lib/types";
 
 export type Loaded<T> = { data: T } | { error: ApiError };
-
-// The layout and the page both need the list; cache() shares one call per render.
-const getClusters = cache(() => serverRequest<Cluster[] | null>("/clusters"));
 
 // A 401 means the session ended after the layout checked it, so go to sign-in.
 // Other API failures come back as a value so the page can draw an inline alert
@@ -33,8 +29,12 @@ export function loadOrRedirect<T>(path: string, options: { missing?: boolean } =
   return settle(serverRequest<T>(path), options);
 }
 
+export function loadClusters(): Promise<Loaded<Cluster[] | null>> {
+  return settle(getClusters());
+}
+
 export async function loadActiveCluster(param: string | undefined): Promise<{ cluster: Cluster | null } | { error: ApiError }> {
-  const loaded = await settle(getClusters());
+  const loaded = await loadClusters();
   if ("error" in loaded) return loaded;
   return { cluster: resolveActiveCluster(param, loaded.data ?? []) };
 }

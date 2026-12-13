@@ -100,6 +100,24 @@ answer, because the backend replies only after the fix has run and been verified
 (`timeouts.verifySeconds`, default 60). The chart sets it to `timeouts.verifySeconds`
 plus 70 (130 by default), so raising the verify wait raises it too.
 
+### Diagnosis latency
+
+`diagnosis_timing` logs one record for each valid delivery. Compare p95 of
+`queue_wait_ms + worker_wait_ms` for first deliveries, plus `diagnosis_ms`
+and `callback_ms`, under a similar incident rate. Redeliveries report
+`stream_age_ms` instead of queue wait because the stream timestamp also
+includes previous attempts. `diagnosis_agent_timing` reports model and tool
+call counts and durations when the model runs. Tool durations are summed,
+so parallel tool calls can add up to more than their wall-clock time.
+
+If queue wait dominates, try `ai.diagnosisConcurrency=2` against the default
+of 1. Outside Helm, set `DIAGNOSIS_CONCURRENCY` (1 to 8). Diagnoses with the
+same `group_key` run one at a time in delivery order inside the process,
+including their callbacks. A failed delivery can return later for retry.
+Use a single AI process with concurrency enabled. Helm requires one replica
+and uses a Recreate rollout for that setting, so there is a brief interruption
+while the AI pod is replaced. JetStream holds queued incidents during it.
+
 ## Beyla (live cluster topology)
 
 Optional, off by default (`beyla.enabled=false`). When enabled the chart

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import time
@@ -114,20 +115,23 @@ class RuntimeConfigClient:
         self._clock = clock
         self._last_good = RuntimeConfig()
         self._attempted_at: float | None = None
+        self._refresh = asyncio.Lock()
 
     async def get(self) -> RuntimeConfig:
-        now = self._clock()
-        if self._attempted_at is not None and now - self._attempted_at < self._ttl:
+        # Concurrent diagnoses share the same refresh before using permissions.
+        async with self._refresh:
+            now = self._clock()
+            if self._attempted_at is not None and now - self._attempted_at < self._ttl:
+                return self._last_good
+            try:
+                self._last_good = await self._fetch()
+            except _BadResponse as e:
+                logger.warning("runtime config unusable (%s); using the last good value or the environment", e)
+            except Exception as e:
+                # Type only: exception text can carry URLs or response fragments.
+                logger.warning("runtime config fetch failed (%s); using the last good value or the environment", type(e).__name__)
+            self._attempted_at = now
             return self._last_good
-        self._attempted_at = now
-        try:
-            self._last_good = await self._fetch()
-        except _BadResponse as e:
-            logger.warning("runtime config unusable (%s); using the last good value or the environment", e)
-        except Exception as e:  # never let a config refresh take down an investigation
-            # Type only: exception text can carry URLs or response fragments.
-            logger.warning("runtime config fetch failed (%s); using the last good value or the environment", type(e).__name__)
-        return self._last_good
 
     async def _fetch(self) -> RuntimeConfig:
         if not self._token:

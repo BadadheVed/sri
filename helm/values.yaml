@@ -84,6 +84,8 @@ mcpReadonly:
 
 ai:
   replicaCount: 1
+  # Concurrent diagnoses per AI process. Values above 1 require one replica.
+  diagnosisConcurrency: 1
   # How incidents are diagnosed. "llm_first": the model investigates every
   # incident with the read-only tools and picks among the enabled actions (rule
   # diagnosis only if the model call fails). "rules_first": CrashLoopBackOff and

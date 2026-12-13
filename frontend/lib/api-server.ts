@@ -13,7 +13,7 @@ import {
   PROXY_MISCONFIGURED_MESSAGE,
   resolveBackendUrl,
 } from "@/lib/backend-url";
-import type { Providers, User } from "@/lib/types";
+import type { Cluster, Providers, User } from "@/lib/types";
 
 // path is "/segment/segment" with an optional "?query". Screens interpolate
 // route params into it, and Next decodes those, so "%2e%2e%2f" arrives here as
@@ -70,3 +70,6 @@ export const getMe = cache(async (): Promise<User | null> => {
 });
 
 export const getProviders = cache(() => serverRequest<Providers>("/auth/providers"));
+
+// The shell and the page use the same cluster list for this server render.
+export const getClusters = cache(() => serverRequest<Cluster[] | null>("/clusters"));

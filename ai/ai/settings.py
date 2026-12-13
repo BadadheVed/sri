@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     # Wall-clock budget for resolving settings and diagnosing one incident.
     # The callback has its own budget because the backend may verify a fix.
     diagnosis_timeout_seconds: float = Field(default=300.0, gt=0, allow_inf_nan=False)
+    diagnosis_concurrency: int = Field(default=1, ge=1, le=8)
 
     # How long ai/ waits for backend/'s answer to the diagnosis callback. The
     # backend answers only after it has executed the fix and verified it, and

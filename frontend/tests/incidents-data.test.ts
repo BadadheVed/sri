@@ -3,7 +3,10 @@ import { loadActiveCluster, loadOrRedirect } from "@/lib/incident-data";
 import type { Cluster } from "@/lib/types";
 
 const mockServerRequest = jest.fn();
-jest.mock("@/lib/api-server", () => ({ serverRequest: (path: string) => mockServerRequest(path) }));
+jest.mock("@/lib/api-server", () => ({
+  serverRequest: (path: string) => mockServerRequest(path),
+  getClusters: () => mockServerRequest("/clusters"),
+}));
 
 const mockRedirect = jest.fn((to: string): never => {
   throw new Error(`NEXT_REDIRECT ${to}`);
@@ -16,7 +19,6 @@ jest.mock("next/navigation", () => ({
   notFound: () => mockNotFound(),
 }));
 
-// cache() only de-duplicates inside a React server render; outside one it is a pass-through.
 function cluster(overrides: Partial<Cluster> & Pick<Cluster, "id">): Cluster {
   return {
     name: overrides.id,

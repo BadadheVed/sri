@@ -4,8 +4,11 @@ import asyncio
 import json
 import logging
 import re
+from time import perf_counter
 from typing import Any
+from uuid import UUID
 
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.tools import BaseTool
 from langgraph.errors import GraphRecursionError
@@ -28,6 +31,52 @@ RECURSION_LIMIT = 11
 # Actions that take no action_params ("none" always does). The list of actions
 # itself is ai.prompts.KNOWN_ACTIONS, narrowed per message to the enabled ones.
 _NO_PARAM_ACTIONS = ("restart_pod", "rollback_deployment", "rollout_restart", "none")
+
+
+class _InvestigationTiming(BaseCallbackHandler):
+    run_inline = True
+
+    def __init__(self) -> None:
+        self.model_runs: dict[UUID, float] = {}
+        self.tool_runs: dict[UUID, float] = {}
+        self.model_seconds = 0.0
+        self.tool_seconds = 0.0
+        self.model_calls = 0
+        self.tool_calls = 0
+
+    def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
+        self.model_calls += 1
+        self.model_runs[run_id] = perf_counter()
+
+    def on_llm_end(self, response, *, run_id, **kwargs):
+        started = self.model_runs.pop(run_id, None)
+        if started is not None:
+            self.model_seconds += perf_counter() - started
+
+    on_llm_error = on_llm_end
+
+    def on_tool_start(self, serialized, input_str, *, run_id, parent_run_id=None, **kwargs):
+        # The guard wraps another tool. Its nested callback is already covered
+        # by the outer call's duration.
+        if parent_run_id not in self.tool_runs:
+            self.tool_calls += 1
+            self.tool_runs[run_id] = perf_counter()
+
+    def on_tool_end(self, output, *, run_id, **kwargs):
+        started = self.tool_runs.pop(run_id, None)
+        if started is not None:
+            self.tool_seconds += perf_counter() - started
+
+    on_tool_error = on_tool_end
+
+    def log(self, incident_id: str) -> None:
+        now = perf_counter()
+        model = self.model_seconds + sum(now - t for t in self.model_runs.values())
+        tools = self.tool_seconds + sum(now - t for t in self.tool_runs.values())
+        logger.info(
+            "diagnosis_agent_timing incident=%s model_calls=%d model_ms=%.1f tool_calls=%d tool_ms=%.1f",
+            incident_id, self.model_calls, model * 1000, self.tool_calls, tools * 1000,
+        )
 
 
 async def investigate(
@@ -63,9 +112,11 @@ async def investigate(
     # Streamed (not ainvoke) so the state reached so far survives an aborted
     # run: the runaway investigation is the one whose spend matters most.
     state: dict[str, Any] | None = None
+    timing = _InvestigationTiming()
     try:
         async for state in agent.astream(
-            {"messages": messages}, config={"recursion_limit": RECURSION_LIMIT}, stream_mode="values",
+            {"messages": messages}, config={"recursion_limit": RECURSION_LIMIT, "callbacks": [timing]},
+            stream_mode="values",
         ):
             pass
     except GraphRecursionError:
@@ -78,6 +129,7 @@ async def investigate(
             recommended_action="none", confidence=0.0,
         )
     finally:
+        timing.log(incident.incident_id)
         _record_usage(incident, state, meter)
     return _parse_diagnosis(state["messages"][-1].content, offered)
 

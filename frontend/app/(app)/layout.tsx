@@ -7,7 +7,7 @@ import { Sidebar } from '@/components/shell/Sidebar'
 import { SkipLink } from '@/components/shell/SkipLink'
 import { Logo } from '@/components/ui'
 import { ApiError } from '@/lib/api'
-import { getMe, serverRequest } from '@/lib/api-server'
+import { getClusters, getMe } from '@/lib/api-server'
 import type { Cluster, User } from '@/lib/types'
 
 const UNREACHABLE = 'SAGE could not reach its backend. Check that it is running, then reload this page.'
@@ -56,7 +56,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
   let clustersError: ApiError | null = null
   try {
     // A Go nil slice arrives as null.
-    clusters = (await serverRequest<Cluster[] | null>('/clusters')) ?? []
+    clusters = (await getClusters()) ?? []
   } catch (error) {
     // The shell still renders: the person can reach Settings or sign out even
     // when this one call fails.

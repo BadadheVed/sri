@@ -10,6 +10,7 @@ data:
   REMEDIATION_MODE: {{ include "sage.validatedMode" . | quote }}
   VERIFY_TIMEOUT_SECONDS: {{ .Values.timeouts.verifySeconds | quote }}
   DIAGNOSIS_TIMEOUT_SECONDS: {{ .Values.timeouts.diagnosisSeconds | quote }}
+  DIAGNOSIS_CONCURRENCY: {{ .Values.ai.diagnosisConcurrency | quote }}
   # ai/ waits this long for the diagnosis callback, which the backend answers only
   # after execute + verify, so it is the verify wait plus 70 s of headroom.
   CALLBACK_TIMEOUT_SECONDS: {{ add (int .Values.timeouts.verifySeconds) 70 | quote }}

@@ -1,6 +1,8 @@
+import asyncio
 import json
 import logging
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -83,6 +85,28 @@ async def test_get_fetches_with_its_own_bearer_token_and_parses_the_response():
         langfuse_host="http://lf:3000", langfuse_public_key="pk-1", langfuse_secret_key=LF_SECRET,
         enabled_read_tools=tuple(ALL_TOOLS), enabled_actions=tuple(ALL_ACTIONS), fetched=True,
     )
+
+
+async def test_concurrent_reads_share_the_first_permission_snapshot():
+    client = RuntimeConfigClient("http://backend:8080", "t", clock=Clock())
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    config = RuntimeConfig(enabled_read_tools=(), enabled_actions=(), fetched=True)
+
+    async def fetch():
+        entered.set()
+        await release.wait()
+        return config
+
+    with patch.object(client, "_fetch", AsyncMock(side_effect=fetch)) as request:
+        first = asyncio.create_task(client.get())
+        await entered.wait()
+        second = asyncio.create_task(client.get())
+        await asyncio.sleep(0)
+        assert not second.done()
+        release.set()
+        assert await asyncio.gather(first, second) == [config, config]
+        request.assert_awaited_once()
 
 
 async def test_trailing_slash_on_base_url_is_tolerated():

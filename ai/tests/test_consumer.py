@@ -1,6 +1,7 @@
 import asyncio
 import inspect
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -32,11 +33,13 @@ class _FakeMsg:
         self.calls.append("term")
 
 
-def _incident_bytes(incident_id: str = "incident-1", *, signal_type: str = "CrashLoopBackOff") -> bytes:
+def _incident_bytes(
+    incident_id: str = "incident-1", *, signal_type: str = "CrashLoopBackOff", group: str = "default/Pod/web-1",
+) -> bytes:
     now = datetime.now(timezone.utc)
     return PendingIncident(
         incident_id=incident_id, namespace="default", kind="Pod", name="web-1",
-        group_key="default/Pod/web-1",
+        group_key=group,
         signals=[SignalPayload(type=signal_type, severity="warning", timestamp=now, raw="")],
         first_seen=now, last_seen=now,
     ).model_dump_json().encode()
@@ -71,6 +74,76 @@ async def test_handle_message_diagnoses_and_posts_back():
     call_args = mock_post.call_args.args
     assert call_args[1] == "incident-1"
     assert call_args[2].failure_mode == "CrashLoopBackOff"
+
+
+@pytest.mark.parametrize("delivery", [1, 2])
+async def test_timing_distinguishes_queue_wait_from_redelivery_age(caplog, delivery):
+    msg = _FakeMsg(_incident_bytes())
+    msg.metadata = SimpleNamespace(
+        timestamp=datetime.now(timezone.utc) - timedelta(seconds=2), num_delivered=delivery,
+    )
+    with caplog.at_level("INFO"), patch("ai.consumer.post_diagnosis", AsyncMock()):
+        await _process_message(msg, _settings(), None, [], None)
+    line = next(r.message for r in caplog.records if r.message.startswith("diagnosis_timing "))
+    fields = dict(word.split("=", 1) for word in line.split()[1:])
+    assert float(fields["stream_age_ms"]) >= 1999
+    assert fields["queue_wait_ms"] == (fields["stream_age_ms"] if delivery == 1 else "None")
+    assert float(fields["diagnosis_ms"]) >= 0
+    assert float(fields["callback_ms"]) >= 0
+    assert fields["outcome"] == "acked"
+
+
+async def test_concurrent_worker_is_bounded_and_keeps_workloads_ordered_through_ack():
+    messages = [
+        _FakeMsg(_incident_bytes("a1", group="a")),
+        _FakeMsg(_incident_bytes("a2", group="a")),
+        _FakeMsg(_incident_bytes("b", group="b")),
+        _FakeMsg(_incident_bytes("c", group="c")),
+    ]
+    queued = iter(messages)
+    release = {name: asyncio.Event() for name in ("a1", "a2", "b", "c")}
+    entered: asyncio.Queue[str] = asyncio.Queue()
+    got_last = asyncio.Event()
+
+    async def fetch(*args, **kwargs):
+        msg = next(queued, None)
+        if msg is None:
+            await asyncio.Future()
+        return [msg]
+
+    async def callback(settings, name, diagnosis):
+        if name == "a2":
+            assert messages[0].calls[-1] == "ack"
+        entered.put_nowait(name)
+        await release[name].wait()
+
+    async def last_ack():
+        messages[-1].calls.append("ack")
+        got_last.set()
+
+    messages[-1].ack = last_ack
+    nc = MagicMock(close=AsyncMock())
+    nc.jetstream.return_value.pull_subscribe = AsyncMock(return_value=MagicMock(fetch=fetch))
+    settings = _settings().model_copy(update={"diagnosis_concurrency": 2})
+    with patch("ai.consumer.nats.connect", AsyncMock(return_value=nc)), patch("ai.consumer.post_diagnosis", callback):
+        worker = asyncio.create_task(run(settings, None, [], None))
+        try:
+            async with asyncio.timeout(2):
+                assert {await entered.get(), await entered.get()} == {"a1", "b"}
+                release["b"].set()
+                assert await entered.get() == "c"
+                release["c"].set()
+                await got_last.wait()
+                assert entered.empty()
+                release["a1"].set()
+                assert await entered.get() == "a2"
+        finally:
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+    assert messages[1].calls == []
+    assert messages[2].calls == ["ack"]
+    nc.close.assert_awaited_once()
 
 
 async def test_process_message_acks_on_success():
@@ -310,7 +383,7 @@ async def test_the_durable_consumer_is_created_with_a_delivery_limit_and_the_lon
 
     js = MagicMock()
     js.pull_subscribe = AsyncMock(side_effect=StopLoop)
-    nc = MagicMock()
+    nc = MagicMock(close=AsyncMock())
     nc.jetstream.return_value = js
     with patch("ai.consumer.nats.connect", AsyncMock(return_value=nc)):
         with pytest.raises(StopLoop):
@@ -418,7 +491,7 @@ async def test_a_stalled_diagnosis_times_out_and_the_consumer_handles_the_next_i
 
     post = AsyncMock(side_effect=callback)
     sub = MagicMock(fetch=AsyncMock(side_effect=[[stalled], [next_msg], StopLoop]))
-    nc = MagicMock()
+    nc = MagicMock(close=AsyncMock())
     nc.jetstream.return_value.pull_subscribe = AsyncMock(return_value=sub)
     # Expire on the next event loop turn without depending on a short real-time sleep.
     settings = _settings().model_copy(update={"diagnosis_timeout_seconds": 0.0})

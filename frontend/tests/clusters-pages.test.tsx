@@ -5,7 +5,7 @@ import NewClusterPage from '@/app/(app)/clusters/new/page'
 import ClustersPage from '@/app/(app)/clusters/page'
 import { ApiError } from '@/lib/api'
 import { getMe } from '@/lib/api-server'
-import { loadOrRedirect } from '@/lib/incident-data'
+import { loadClusters, loadOrRedirect } from '@/lib/incident-data'
 import { admin, inCluster, Shell, viewer } from './shell-fixtures'
 
 class Redirect extends Error {
@@ -26,10 +26,11 @@ jest.mock('next/navigation', () => ({
   useSearchParams: () => new URLSearchParams(),
 }))
 jest.mock('@/lib/api-server', () => ({ getMe: jest.fn() }))
-jest.mock('@/lib/incident-data', () => ({ loadOrRedirect: jest.fn(), serverNow: () => Date.parse('2026-11-12T10:00:30Z') }))
+jest.mock('@/lib/incident-data', () => ({ loadClusters: jest.fn(), loadOrRedirect: jest.fn(), serverNow: () => Date.parse('2026-11-12T10:00:30Z') }))
 
 const me = jest.mocked(getMe)
 const load = jest.mocked(loadOrRedirect)
+const list = jest.mocked(loadClusters)
 
 async function show(element: Promise<React.ReactNode> | React.ReactNode) {
   render(<Shell>{await element}</Shell>)
@@ -41,21 +42,21 @@ describe('/clusters', () => {
   test('signed out goes to sign-in without loading anything', async () => {
     me.mockResolvedValue(null)
     await expect(ClustersPage()).rejects.toMatchObject({ to: '/sign-in' })
-    expect(load).not.toHaveBeenCalled()
+    expect(list).not.toHaveBeenCalled()
   })
 
   test('a null list (an unset Go slice) is an empty list', async () => {
     me.mockResolvedValue(admin)
-    load.mockResolvedValue({ data: null })
+    list.mockResolvedValue({ data: null })
     await show(ClustersPage())
     expect(screen.getByText(/No clusters connected yet\./)).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Connect a cluster' })).toBeInTheDocument()
-    expect(load).toHaveBeenCalledWith('/clusters')
+    expect(list).toHaveBeenCalledTimes(1)
   })
 
   test('lists the clusters', async () => {
     me.mockResolvedValue(viewer)
-    load.mockResolvedValue({ data: [inCluster] })
+    list.mockResolvedValue({ data: [inCluster] })
     await show(ClustersPage())
     expect(screen.getByRole('link', { name: 'sage-kind' })).toHaveAttribute('href', '/clusters/home')
     expect(screen.queryByRole('link', { name: 'Connect a cluster' })).not.toBeInTheDocument()
@@ -63,7 +64,7 @@ describe('/clusters', () => {
 
   test('a failed load shows the error with a retry link, and keeps the header', async () => {
     me.mockResolvedValue(admin)
-    load.mockResolvedValue({ error: new ApiError(502, 'unknown', 'Bad Gateway') })
+    list.mockResolvedValue({ error: new ApiError(502, 'unknown', 'Bad Gateway') })
     await show(ClustersPage())
     expect(screen.getByRole('heading', { level: 1, name: 'Clusters' })).toBeInTheDocument()
     expect(screen.getByRole('alert')).toHaveTextContent('SAGE could not load clusters.')
